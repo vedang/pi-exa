@@ -1,0 +1,11 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": ["vitest.config.unit.ts", "vitest.config.integration.ts"],
+  "project": ["src/**/*.ts", "__tests__/**/*.ts", "vitest.config.*.ts"],
+  "ignoreDependencies": [
+    "@biomejs/biome",
+    "@earendil-works/pi-ai",
+    "@earendil-works/pi-tui"
+  ],
+  "ignoreBinaries": ["make"]
+}
