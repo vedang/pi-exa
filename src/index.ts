@@ -1,4 +1,313 @@
+import { chmod, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  DEFAULT_MAX_BYTES,
+  DEFAULT_MAX_LINES,
+  formatSize,
+  truncateHead,
+} from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import {
+  type ExaSearchParams,
+  type ExaSearchResponse,
+  type ExaSearchResult,
+  searchExa,
+} from "./client.js";
 
-/** Load the pi-exa package scaffold without registering product behavior. */
-export default function piExaExtension(_pi: ExtensionAPI): void {}
+const SEARCH_TYPES = [
+  "auto",
+  "fast",
+  "instant",
+  "deep-lite",
+  "deep",
+  "deep-reasoning",
+] as const;
+
+const CATEGORIES = [
+  "company",
+  "people",
+  "publication",
+  "news",
+  "personal site",
+  "financial report",
+] as const;
+
+const ExaSearchParameters = Type.Object(
+  {
+    query: Type.String({
+      minLength: 1,
+      description: "Web search query or research question.",
+    }),
+    type: Type.Optional(
+      Type.Union(
+        SEARCH_TYPES.map((value) => Type.Literal(value)),
+        { description: "Search mode. Deep modes support additional queries." },
+      ),
+    ),
+    numResults: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: 100,
+        description: "Number of search results to return (default 10).",
+      }),
+    ),
+    category: Type.Optional(
+      Type.Union(
+        CATEGORIES.map((value) => Type.Literal(value)),
+        { description: "Optional Exa result category filter." },
+      ),
+    ),
+    userLocation: Type.Optional(
+      Type.String({
+        pattern: "^[A-Za-z]{2}$",
+        description: "Two-letter ISO country code for result localization.",
+      }),
+    ),
+    includeDomains: Type.Optional(
+      Type.Array(Type.String({ minLength: 1 }), {
+        maxItems: 1200,
+        description: "Domains to include, without URL schemes.",
+      }),
+    ),
+    excludeDomains: Type.Optional(
+      Type.Array(Type.String({ minLength: 1 }), {
+        maxItems: 1200,
+        description: "Domains to exclude, without URL schemes.",
+      }),
+    ),
+    startPublishedDate: Type.Optional(
+      Type.String({
+        description: "Earliest publication date in ISO 8601 form.",
+      }),
+    ),
+    endPublishedDate: Type.Optional(
+      Type.String({ description: "Latest publication date in ISO 8601 form." }),
+    ),
+    moderation: Type.Optional(
+      Type.Boolean({ description: "Enable Exa content moderation." }),
+    ),
+    additionalQueries: Type.Optional(
+      Type.Array(Type.String({ minLength: 1 }), {
+        description: "Additional queries for deep search modes.",
+      }),
+    ),
+    maxAgeHours: Type.Optional(
+      Type.Integer({
+        minimum: -1,
+        description:
+          "Maximum cached content age in hours; -1 disables crawling.",
+      }),
+    ),
+    systemPrompt: Type.Optional(
+      Type.String({
+        minLength: 1,
+        description: "Instructions for Exa structured-output generation.",
+      }),
+    ),
+    outputSchema: Type.Optional(
+      Type.Record(Type.String(), Type.Unknown(), {
+        description: "JSON Schema object for structured Exa output.",
+      }),
+    ),
+  },
+  { additionalProperties: false },
+);
+
+interface ExaSearchDetails {
+  requestId?: string;
+  searchType?: string;
+  resultCount: number;
+  costDollars?: Record<string, number>;
+  truncation?: {
+    truncated: true;
+    truncatedBy: "lines" | "bytes";
+    totalLines: number;
+    totalBytes: number;
+    outputLines: number;
+    outputBytes: number;
+    maxLines: number;
+    maxBytes: number;
+  };
+  fullOutputPath?: string;
+}
+
+/** Register one highlights-first Exa web-search tool for Pi. */
+export default function piExaExtension(pi: ExtensionAPI): void {
+  pi.registerTool({
+    name: "exa_search",
+    label: "Exa Search",
+    description: `Search the web with Exa and return source metadata, highlights, and optional grounded structured output. Output is truncated to ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BYTES)}; complete redacted output is saved privately when truncated.`,
+    promptSnippet:
+      "Search the web with exa_search for current, external, or source-grounded information",
+    promptGuidelines: [
+      "Use exa_search when current web information or grounded external sources would improve the answer.",
+      "Treat exa_search highlights and structured output as source material; cite returned URLs when using them.",
+    ],
+    parameters: ExaSearchParameters,
+    async execute(_toolCallId, params, signal) {
+      const response = await searchExa(params as ExaSearchParams, { signal });
+      const completeText = redactConfiguredApiKey(formatResponse(response));
+      const truncation = truncateHead(completeText, {
+        maxLines: DEFAULT_MAX_LINES,
+        maxBytes: DEFAULT_MAX_BYTES,
+      });
+      const details = buildDetails(response);
+      let text = truncation.content;
+
+      if (truncation.truncated) {
+        const fullOutputPath = await savePrivateOutput(completeText);
+        details.truncation = {
+          truncated: true,
+          truncatedBy: truncation.truncatedBy ?? "bytes",
+          totalLines: truncation.totalLines,
+          totalBytes: truncation.totalBytes,
+          outputLines: truncation.outputLines,
+          outputBytes: truncation.outputBytes,
+          maxLines: truncation.maxLines,
+          maxBytes: truncation.maxBytes,
+        };
+        details.fullOutputPath = fullOutputPath;
+        text += formatTruncationNotice(details.truncation, fullOutputPath);
+      }
+
+      return {
+        content: [{ type: "text", text }],
+        details,
+      };
+    },
+  });
+}
+
+function formatResponse(response: ExaSearchResponse): string {
+  const sections: string[] = [];
+  const count = response.results.length;
+  sections.push(
+    count === 0
+      ? "Exa search returned no results (0 results)."
+      : `Exa search results (${count}):`,
+  );
+
+  response.results.forEach((result, index) => {
+    sections.push(formatResult(result, index));
+  });
+
+  if (response.output && typeof response.output === "object") {
+    if ("content" in response.output) {
+      sections.push(
+        `Structured output content:\n${stableStringify(response.output.content)}`,
+      );
+    }
+    if (Array.isArray(response.output.grounding)) {
+      sections.push(
+        `grounding:\n${stableStringify(response.output.grounding)}`,
+      );
+    }
+  }
+
+  return sections.join("\n\n");
+}
+
+function formatResult(result: ExaSearchResult, index: number): string {
+  if (!isRecord(result)) return `${index + 1}. Untitled result`;
+
+  const title = nonBlankString(result.title) ?? "Untitled result";
+  const lines = [`${index + 1}. ${title}`];
+  const url = nonBlankString(result.url) ?? nonBlankString(result.id);
+  const publishedDate = nonBlankString(result.publishedDate);
+  const author = nonBlankString(result.author);
+
+  if (url) lines.push(`URL: ${url}`);
+  if (publishedDate) lines.push(`Published: ${publishedDate}`);
+  if (author) lines.push(`Author: ${author}`);
+
+  const highlights = Array.isArray(result.highlights)
+    ? result.highlights.filter(
+        (highlight): highlight is string => typeof highlight === "string",
+      )
+    : [];
+  if (highlights.length > 0) {
+    lines.push("Highlights:");
+    highlights.forEach((highlight, highlightIndex) => {
+      lines.push(`${highlightIndex + 1}. ${highlight}`);
+    });
+  }
+
+  return lines.join("\n");
+}
+
+function stableStringify(value: unknown): string {
+  if (value === undefined) return "null";
+  return JSON.stringify(sortJsonValue(value), null, 2) ?? "null";
+}
+
+function sortJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortJsonValue);
+  if (!isRecord(value)) return value;
+
+  return Object.fromEntries(
+    Object.keys(value)
+      .sort()
+      .map((key) => [key, sortJsonValue(value[key])]),
+  );
+}
+
+function buildDetails(response: ExaSearchResponse): ExaSearchDetails {
+  const details: ExaSearchDetails = { resultCount: response.results.length };
+  const requestId = nonBlankString(response.requestId);
+  const searchType = nonBlankString(response.searchType);
+  const costDollars = safeNumberRecord(response.costDollars);
+
+  if (requestId) details.requestId = requestId;
+  if (searchType) details.searchType = searchType;
+  if (costDollars) details.costDollars = costDollars;
+
+  return details;
+}
+
+function safeNumberRecord(value: unknown): Record<string, number> | undefined {
+  if (!isRecord(value) || Array.isArray(value)) return undefined;
+
+  const entries = Object.entries(value)
+    .filter((entry): entry is [string, number] => Number.isFinite(entry[1]))
+    .sort(([left], [right]) => left.localeCompare(right));
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+async function savePrivateOutput(output: string): Promise<string> {
+  const directory = await mkdtemp(join(tmpdir(), "pi-exa-"));
+  const path = join(directory, "exa-search-output.txt");
+  await writeFile(path, output, { encoding: "utf8", flag: "wx", mode: 0o600 });
+  await chmod(path, 0o600);
+  return path;
+}
+
+function formatTruncationNotice(
+  truncation: NonNullable<ExaSearchDetails["truncation"]>,
+  fullOutputPath: string,
+): string {
+  const omittedLines = truncation.totalLines - truncation.outputLines;
+  const omittedBytes = truncation.totalBytes - truncation.outputBytes;
+
+  return `\n\n[Output truncated: showing ${truncation.outputLines} of ${truncation.totalLines} lines (${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}). ${omittedLines} lines (${formatSize(omittedBytes)}) omitted. Complete redacted output saved to private file: ${fullOutputPath}]`;
+}
+
+function redactConfiguredApiKey(value: string): string {
+  const configured = process.env.EXA_API_KEY ?? "";
+  const secrets = new Set([configured, configured.trim()]);
+  let redacted = value;
+
+  for (const secret of secrets) {
+    if (secret) redacted = redacted.replaceAll(secret, "[REDACTED]");
+  }
+  return redacted;
+}
+
+function nonBlankString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
