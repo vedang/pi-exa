@@ -1,0 +1,4 @@
+.env
+.agents/plans/
+.pi-subagents/
+.pi/extensions/simplify-code.json
