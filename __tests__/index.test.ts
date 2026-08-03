@@ -1,0 +1,323 @@
+import { readFile, rm } from "node:fs/promises";
+import { dirname } from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  DEFAULT_MAX_BYTES,
+  DEFAULT_MAX_LINES,
+} from "@earendil-works/pi-coding-agent";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import piExaExtension from "../src/index.js";
+
+const FAKE_API_KEY = "exa-tool-test-key-never-real";
+
+interface SchemaNode {
+  type?: string;
+  const?: unknown;
+  minimum?: number;
+  maximum?: number;
+  anyOf?: SchemaNode[];
+  properties?: Record<string, SchemaNode>;
+  required?: string[];
+}
+
+interface ToolResult {
+  content: Array<{ type: string; text?: string }>;
+  details?: unknown;
+}
+
+interface RegisteredTool {
+  name: string;
+  label: string;
+  description: string;
+  promptSnippet?: string;
+  promptGuidelines?: string[];
+  parameters: SchemaNode;
+  execute: (
+    toolCallId: string,
+    params: Record<string, unknown>,
+    signal: AbortSignal | undefined,
+    onUpdate: undefined,
+    context: never,
+  ) => Promise<ToolResult>;
+}
+
+function captureTools(): RegisteredTool[] {
+  const tools: RegisteredTool[] = [];
+  const api = {
+    registerTool(tool: unknown) {
+      tools.push(tool as RegisteredTool);
+    },
+  };
+  piExaExtension(api as ExtensionAPI);
+  return tools;
+}
+
+function captureTool(): RegisteredTool {
+  const tools = captureTools();
+  expect(tools).toHaveLength(1);
+  const tool = tools[0];
+  if (!tool) throw new Error("Expected exa_search registration");
+  return tool;
+}
+
+function jsonResponse(body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function resultText(result: ToolResult): string {
+  return result.content
+    .filter((part) => part.type === "text")
+    .map((part) => part.text ?? "")
+    .join("\n");
+}
+
+function literals(schema: SchemaNode | undefined): unknown[] {
+  return schema?.anyOf?.map((item) => item.const) ?? [];
+}
+
+async function execute(
+  tool: RegisteredTool,
+  params: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<ToolResult> {
+  return tool.execute("tool-call-test", params, signal, undefined, {} as never);
+}
+
+describe("pi-exa extension", () => {
+  beforeEach(() => {
+    vi.stubEnv("EXA_API_KEY", FAKE_API_KEY);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("registers exactly one exa_search tool with useful prompt metadata", () => {
+    const tool = captureTool();
+
+    expect(tool.name).toBe("exa_search");
+    expect(tool.label).toMatch(/Exa/i);
+    expect(tool.description).toMatch(/web search|search the web/i);
+    expect(tool.description).toMatch(/highlight/i);
+    expect(tool.description).toMatch(/truncat/i);
+    expect(
+      [tool.promptSnippet, ...(tool.promptGuidelines ?? [])]
+        .filter(Boolean)
+        .join(" "),
+    ).toMatch(/exa_search/);
+  });
+
+  it("exposes the supported schema, ranges, and canonical enums", () => {
+    const properties = captureTool().parameters.properties;
+    if (!properties) throw new Error("Expected object parameter schema");
+
+    expect(Object.keys(properties).sort()).toEqual(
+      [
+        "additionalQueries",
+        "category",
+        "endPublishedDate",
+        "excludeDomains",
+        "includeDomains",
+        "maxAgeHours",
+        "moderation",
+        "numResults",
+        "outputSchema",
+        "query",
+        "startPublishedDate",
+        "systemPrompt",
+        "type",
+        "userLocation",
+      ].sort(),
+    );
+    expect(captureTool().parameters.required).toEqual(["query"]);
+    expect(literals(properties.type)).toEqual([
+      "auto",
+      "fast",
+      "instant",
+      "deep-lite",
+      "deep",
+      "deep-reasoning",
+    ]);
+    expect(literals(properties.category)).toEqual([
+      "company",
+      "people",
+      "publication",
+      "news",
+      "personal site",
+      "financial report",
+    ]);
+    expect(properties.numResults).toMatchObject({
+      type: "integer",
+      minimum: 1,
+      maximum: 100,
+    });
+  });
+
+  it("does not expose deprecated or unsupported request fields", () => {
+    const properties = captureTool().parameters.properties ?? {};
+
+    for (const field of [
+      "useAutoprompt",
+      "includeUrls",
+      "excludeUrls",
+      "numSentences",
+      "highlightsPerUrl",
+      "tokensNum",
+      "livecrawl",
+      "stream",
+      "text",
+      "summary",
+    ]) {
+      expect(properties).not.toHaveProperty(field);
+    }
+  });
+
+  it("formats raw results and returns safe useful details", async () => {
+    const response = {
+      requestId: "req-raw",
+      searchType: "auto",
+      results: [
+        {
+          id: "https://exa.ai/docs",
+          title: "Exa documentation",
+          url: "https://exa.ai/docs",
+          publishedDate: "2025-04-01T00:00:00.000Z",
+          author: "Exa",
+          highlights: ["Exa provides search APIs for AI applications."],
+        },
+      ],
+      costDollars: { search: 0.005, contents: 0.001, total: 0.006 },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(response)),
+    );
+
+    const result = await execute(captureTool(), { query: "Exa API docs" });
+    const text = resultText(result);
+
+    expect(text).toContain("Exa documentation");
+    expect(text).toContain("https://exa.ai/docs");
+    expect(text).toContain("Exa provides search APIs");
+    expect(result.details).toMatchObject({
+      requestId: "req-raw",
+      searchType: "auto",
+      resultCount: 1,
+    });
+    expect(JSON.stringify(result)).not.toContain(FAKE_API_KEY);
+  });
+
+  it("preserves structured output content and grounding", async () => {
+    const response = {
+      requestId: "req-structured",
+      searchType: "deep",
+      results: [
+        { title: "Official source", url: "https://example.com/official" },
+      ],
+      output: {
+        content: { summary: "Grounded answer" },
+        grounding: [
+          {
+            field: "summary",
+            citations: [
+              { url: "https://example.com/official", title: "Official source" },
+            ],
+            confidence: "high",
+          },
+        ],
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(response)),
+    );
+
+    const result = await execute(captureTool(), {
+      query: "Research question",
+      type: "deep",
+      outputSchema: {
+        type: "object",
+        properties: { summary: { type: "string" } },
+        required: ["summary"],
+      },
+    });
+    const serialized = `${resultText(result)}\n${JSON.stringify(result.details)}`;
+
+    expect(serialized).toContain("Grounded answer");
+    expect(serialized).toContain("grounding");
+    expect(serialized).toContain("https://example.com/official");
+    expect(serialized).toContain("high");
+  });
+
+  it("returns a successful readable result when Exa finds nothing", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(
+        jsonResponse({
+          requestId: "req-empty",
+          searchType: "auto",
+          results: [],
+        }),
+      ),
+    );
+
+    const result = await execute(captureTool(), { query: "nothing here" });
+
+    expect(resultText(result)).toMatch(/no results|0 results/i);
+    expect(result.details).toMatchObject({
+      requestId: "req-empty",
+      resultCount: 0,
+    });
+  });
+
+  it("truncates oversized output and saves complete non-secret output", async () => {
+    const oversizedHighlight = Array.from(
+      { length: DEFAULT_MAX_LINES + 100 },
+      (_, index) => `${index}: ${"x".repeat(80)}`,
+    ).join("\n");
+    expect(Buffer.byteLength(oversizedHighlight)).toBeGreaterThan(
+      DEFAULT_MAX_BYTES,
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(
+        jsonResponse({
+          requestId: "req-large",
+          searchType: "auto",
+          results: [
+            {
+              title: "Large result",
+              url: "https://example.com/large",
+              highlights: [oversizedHighlight],
+            },
+          ],
+        }),
+      ),
+    );
+
+    const result = await execute(captureTool(), { query: "large result" });
+    const text = resultText(result);
+    const details = result.details as {
+      truncation?: { truncated?: boolean };
+      fullOutputPath?: string;
+    };
+
+    expect(text).toMatch(/truncated/i);
+    expect(details.truncation?.truncated).toBe(true);
+    expect(details.fullOutputPath).toBeTruthy();
+    const fullOutputPath = details.fullOutputPath as string;
+    try {
+      const fullOutput = await readFile(fullOutputPath, "utf8");
+      expect(fullOutput).toContain("Large result");
+      expect(fullOutput).toContain(`${DEFAULT_MAX_LINES + 99}:`);
+      expect(fullOutput).not.toContain(FAKE_API_KEY);
+    } finally {
+      await rm(dirname(fullOutputPath), { recursive: true, force: true });
+    }
+  });
+});
