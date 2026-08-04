@@ -25,8 +25,8 @@ const DEEP_SEARCH_TYPES = new Set<ExaSearchType>([
 ]);
 const RESTRICTED_CATEGORIES = new Set<ExaCategory>(["company", "people"]);
 
-export type ExaSearchType = (typeof SEARCH_TYPES)[number];
-export type ExaCategory = (typeof CATEGORIES)[number];
+type ExaSearchType = (typeof SEARCH_TYPES)[number];
+type ExaCategory = (typeof CATEGORIES)[number];
 
 /** Supported inputs for Exa's non-streaming `/search` endpoint. */
 export interface ExaSearchParams {
@@ -62,20 +62,20 @@ export interface ExaSearchResult {
   [field: string]: unknown;
 }
 
-export interface ExaGroundingCitation {
+interface ExaGroundingCitation {
   url?: string;
   title?: string;
   [field: string]: unknown;
 }
 
-export interface ExaGrounding {
+interface ExaGrounding {
   field?: string;
   citations?: ExaGroundingCitation[];
   confidence?: string;
   [field: string]: unknown;
 }
 
-export interface ExaStructuredOutput {
+interface ExaStructuredOutput {
   content?: unknown;
   grounding?: ExaGrounding[];
   [field: string]: unknown;
