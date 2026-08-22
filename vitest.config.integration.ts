@@ -1,5 +1,6 @@
 import { defineConfig } from "vitest/config";
 
+// [tag:exa_live_opt_in] Default suites explicitly exclude billable acceptance.
 export default defineConfig({
   test: {
     environment: "node",

@@ -3,7 +3,7 @@ SHELL := /bin/bash
 
 .DEFAULT_GOAL := help
 
-BIOME_SCOPE ?= package.json biome.json knip.json tsconfig.json vitest.config.unit.ts vitest.config.integration.ts $(wildcard src) $(wildcard __tests__)
+BIOME_SCOPE ?= package.json biome.json knip.json tsconfig.json $(wildcard vitest.config.*.ts) $(wildcard src) $(wildcard __tests__)
 
 .PHONY: help
 help: ## Show available targets
@@ -43,3 +43,11 @@ test-integration:
 .PHONY: test
 test: test-unit ## Run deterministic unit then integration suites
 	@$(MAKE) test-integration
+
+# [tag:exa_live_opt_in] Require explicit intent and inherited credentials before
+# invoking the isolated, potentially billable live suite.
+.PHONY: test-live
+test-live: ## Run one opt-in live Exa acceptance request
+	@if [[ "$${PI_EXA_LIVE:-}" != "1" ]]; then printf '%s\n' "Set PI_EXA_LIVE=1 to run live Exa acceptance." >&2; exit 1; fi
+	@key="$${EXA_API_KEY:-}"; if [[ -z "$${key//[[:space:]]/}" ]]; then printf '%s\n' "Set a nonblank EXA_API_KEY to run live Exa acceptance." >&2; exit 1; fi
+	./node_modules/.bin/vitest run --config vitest.config.live.ts
