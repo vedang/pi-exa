@@ -65,6 +65,11 @@ export interface ExaSearchResult {
   [field: string]: unknown;
 }
 
+/** Finite cost leaves grouped by Exa operation. */
+export interface ExaCostDollars {
+  [field: string]: number | ExaCostDollars;
+}
+
 interface ExaGroundingCitation {
   url?: string;
   title?: string;
@@ -88,9 +93,10 @@ interface ExaStructuredOutput {
 export interface ExaSearchResponse {
   requestId?: string;
   searchType?: string;
+  resolvedSearchType?: string;
   results: ExaSearchResult[];
   output?: ExaStructuredOutput;
-  costDollars?: Record<string, number>;
+  costDollars?: ExaCostDollars;
   [field: string]: unknown;
 }
 

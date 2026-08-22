@@ -10,6 +10,7 @@ import {
   truncateHead,
 } from "@earendil-works/pi-coding-agent";
 import {
+  type ExaCostDollars,
   type ExaSearchParams,
   type ExaSearchResponse,
   type ExaSearchResult,
@@ -34,6 +35,9 @@ const CATEGORIES = [
   "personal site",
   "financial report",
 ] as const;
+
+const MAX_COST_METADATA_DEPTH = 4;
+const MAX_COST_METADATA_NODES = 128;
 
 const ExaSearchParameters = Type.Object(
   {
@@ -121,7 +125,7 @@ interface ExaSearchDetails {
   requestId?: string;
   searchType?: string;
   resultCount: number;
-  costDollars?: Record<string, number>;
+  costDollars?: ExaCostDollars;
   truncation?: {
     truncated: true;
     truncatedBy: "lines" | "bytes";
@@ -258,8 +262,10 @@ function sortJsonValue(value: unknown): unknown {
 function buildDetails(response: ExaSearchResponse): ExaSearchDetails {
   const details: ExaSearchDetails = { resultCount: response.results.length };
   const requestId = nonBlankString(response.requestId);
-  const searchType = nonBlankString(response.searchType);
-  const costDollars = safeNumberRecord(response.costDollars);
+  const searchType =
+    nonBlankString(response.searchType) ??
+    nonBlankString(response.resolvedSearchType);
+  const costDollars = safeCostDollars(response.costDollars);
 
   if (requestId) details.requestId = requestId;
   if (searchType) details.searchType = searchType;
@@ -268,13 +274,37 @@ function buildDetails(response: ExaSearchResponse): ExaSearchDetails {
   return details;
 }
 
-function safeNumberRecord(value: unknown): Record<string, number> | undefined {
-  if (!isRecord(value) || Array.isArray(value)) return undefined;
+function safeCostDollars(value: unknown): ExaCostDollars | undefined {
+  const budget = { visitedNodes: 0 };
+  const copied = copyCostNode(value, 0, budget);
+  return typeof copied === "object" ? copied : undefined;
+}
 
-  const entries = Object.entries(value)
-    .filter((entry): entry is [string, number] => Number.isFinite(entry[1]))
-    .sort(([left], [right]) => left.localeCompare(right));
-  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+function copyCostNode(
+  value: unknown,
+  depth: number,
+  budget: { visitedNodes: number },
+): number | ExaCostDollars | undefined {
+  if (budget.visitedNodes >= MAX_COST_METADATA_NODES) return undefined;
+  budget.visitedNodes += 1;
+
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (!isPlainObject(value) || depth > MAX_COST_METADATA_DEPTH) {
+    return undefined;
+  }
+
+  const copiedEntries: Array<[string, number | ExaCostDollars]> = [];
+  for (const key of Object.keys(value).sort()) {
+    if (budget.visitedNodes >= MAX_COST_METADATA_NODES) break;
+    const copied = copyCostNode(value[key], depth + 1, budget);
+    if (copied !== undefined) copiedEntries.push([key, copied]);
+  }
+
+  return copiedEntries.length > 0
+    ? Object.fromEntries(copiedEntries)
+    : undefined;
 }
 
 async function savePrivateOutput(output: string): Promise<string> {
@@ -312,4 +342,10 @@ function nonBlankString(value: unknown): string | undefined {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
 }

@@ -231,6 +231,130 @@ describe("pi-exa extension", () => {
     expect(JSON.stringify(result)).not.toContain(FAKE_API_KEY);
   });
 
+  it.each([
+    ["deep", "deep-lite", "deep"],
+    ["   ", "instant", "instant"],
+  ])(
+    "prefers current search type %j over deprecated %j as %j",
+    async (searchType, resolvedSearchType, expected) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn<typeof fetch>().mockResolvedValue(
+          jsonResponse({
+            requestId: "req-search-type-alias",
+            searchType,
+            resolvedSearchType,
+            results: [],
+          }),
+        ),
+      );
+
+      const result = await execute(captureTool(), { query: "search aliases" });
+
+      expect(result.details).toMatchObject({ searchType: expected });
+    },
+  );
+
+  it("retains only sorted finite nested cost metadata through depth four", async () => {
+    vi.spyOn(JSON, "parse").mockReturnValue({
+      requestId: "req-nested-costs",
+      results: [],
+      costDollars: {
+        total: 0.01,
+        search: {
+          neural: 0.004,
+          negativeAdjustment: -0.001,
+          invalidArray: [0.1],
+          invalidString: "0.1",
+        },
+        invalidNull: null,
+        invalidNaN: Number.NaN,
+        invalidPositiveInfinity: Number.POSITIVE_INFINITY,
+        invalidNegativeInfinity: Number.NEGATIVE_INFINITY,
+        invalidObject: new Date("2025-01-01T00:00:00Z"),
+        depth1: {
+          depth2: {
+            depth3: {
+              depth4: {
+                retained: 0.003,
+                depth5: { dropped: 0.9 },
+              },
+            },
+          },
+        },
+        contents: { summary: 0.003, highlights: 0.002 },
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({})),
+    );
+
+    const result = await execute(captureTool(), { query: "nested costs" });
+    const details = result.details as { costDollars?: unknown };
+
+    expect(JSON.stringify(details.costDollars)).toBe(
+      '{"contents":{"highlights":0.002,"summary":0.003},"depth1":{"depth2":{"depth3":{"depth4":{"retained":0.003}}}},"search":{"negativeAdjustment":-0.001,"neural":0.004},"total":0.01}',
+    );
+  });
+
+  it("caps sorted cost metadata traversal at 128 visited nodes", async () => {
+    const costDollars = Object.fromEntries(
+      Array.from({ length: 130 }, (_, index) => [
+        `cost${String(129 - index).padStart(3, "0")}`,
+        index,
+      ]),
+    );
+    vi.spyOn(JSON, "parse").mockReturnValue({ results: [], costDollars });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({})),
+    );
+
+    const result = await execute(captureTool(), { query: "wide costs" });
+    const details = result.details as {
+      costDollars?: Record<string, number>;
+    };
+    const keys = Object.keys(details.costDollars ?? {});
+
+    expect(keys).toHaveLength(127);
+    expect(keys).toEqual([...keys].sort());
+    expect(keys[0]).toBe("cost000");
+    expect(keys.at(-1)).toBe("cost126");
+  });
+
+  it("formats malformed nullable result fields without crashing", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(
+        jsonResponse({
+          requestId: "req-malformed-results",
+          results: [
+            null,
+            "not an object",
+            [],
+            {
+              title: null,
+              url: 42,
+              id: null,
+              publishedDate: false,
+              author: { name: "not a string" },
+              highlights: [null, 7, "usable highlight"],
+            },
+          ],
+        }),
+      ),
+    );
+
+    const result = await execute(captureTool(), { query: "malformed results" });
+    const text = resultText(result);
+
+    expect(text.match(/Untitled result/g)).toHaveLength(4);
+    expect(text).toContain("Highlights:\n1. usable highlight");
+    expect(text).not.toContain("[object Object]");
+    expect(result.details).toMatchObject({ resultCount: 4 });
+  });
+
   it("preserves structured output content and grounding", async () => {
     const response = {
       requestId: "req-structured",

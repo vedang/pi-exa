@@ -489,6 +489,26 @@ describe("searchExa", () => {
     expect((error as Error).message).not.toContain(FAKE_API_KEY);
   });
 
+  it("preserves current and deprecated search type metadata", async () => {
+    const response = {
+      requestId: "req-search-types",
+      searchType: "deep",
+      resolvedSearchType: "deep-lite",
+      results: [],
+    };
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(jsonResponse(response));
+
+    const result = await searchExa(
+      { query: "Exa", type: "deep" },
+      { fetch: fetchMock },
+    );
+
+    expect(result.searchType).toBe("deep");
+    expect(result.resolvedSearchType).toBe("deep-lite");
+  });
+
   it("returns parsed raw and structured response fields", async () => {
     const response = {
       requestId: "req-response",
