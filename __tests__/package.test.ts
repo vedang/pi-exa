@@ -20,11 +20,8 @@ const manifest = JSON.parse(
   readFileSync(new URL("package.json", packageRoot), "utf8"),
 ) as PackageManifest;
 
-const piPackages = [
-  "@earendil-works/pi-ai",
-  "@earendil-works/pi-coding-agent",
-  "@earendil-works/pi-tui",
-];
+// [tag:exa_non_goals] Keep runtime surface on Pi core APIs and native fetch.
+const piPackages = ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent"];
 
 describe("package metadata", () => {
   it("registers the pi-exa TypeScript extension entry", () => {
@@ -51,13 +48,16 @@ describe("package metadata", () => {
     expect(existsSync(new URL("package-lock.json", packageRoot))).toBe(false);
   });
 
-  it("pins development SDKs while exposing compatible peer ranges", () => {
+  it("pins development SDKs while using Pi host peer ranges", () => {
     expect(Object.keys(manifest.peerDependencies).sort()).toEqual(piPackages);
 
     for (const packageName of piPackages) {
-      expect(manifest.peerDependencies[packageName]).toBe("^0.80.10");
-      expect(manifest.devDependencies[packageName]).toBe("0.80.10");
+      expect(manifest.peerDependencies[packageName]).toBe("*");
+      expect(manifest.devDependencies[packageName]).toBe("0.84.2");
     }
+    expect(manifest.devDependencies).not.toHaveProperty(
+      "@earendil-works/pi-tui",
+    );
   });
 
   it("delegates standard scripts to Make without an Exa SDK dependency", () => {

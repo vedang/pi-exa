@@ -1,7 +1,7 @@
 import { chmod, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Type } from "@earendil-works/pi-ai";
+import { StringEnum, Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   DEFAULT_MAX_BYTES,
@@ -16,6 +16,7 @@ import {
   searchExa,
 } from "./client.js";
 
+// [tag:exa_non_goals] Keep public surface limited to one exa_search tool.
 const SEARCH_TYPES = [
   "auto",
   "fast",
@@ -41,10 +42,9 @@ const ExaSearchParameters = Type.Object(
       description: "Web search query or research question.",
     }),
     type: Type.Optional(
-      Type.Union(
-        SEARCH_TYPES.map((value) => Type.Literal(value)),
-        { description: "Search mode. Deep modes support additional queries." },
-      ),
+      StringEnum(SEARCH_TYPES, {
+        description: "Search mode. Deep modes support additional queries.",
+      }),
     ),
     numResults: Type.Optional(
       Type.Integer({
@@ -54,10 +54,9 @@ const ExaSearchParameters = Type.Object(
       }),
     ),
     category: Type.Optional(
-      Type.Union(
-        CATEGORIES.map((value) => Type.Literal(value)),
-        { description: "Optional Exa result category filter." },
-      ),
+      StringEnum(CATEGORIES, {
+        description: "Optional Exa result category filter.",
+      }),
     ),
     userLocation: Type.Optional(
       Type.String({
@@ -90,12 +89,15 @@ const ExaSearchParameters = Type.Object(
     ),
     additionalQueries: Type.Optional(
       Type.Array(Type.String({ minLength: 1 }), {
+        minItems: 1,
+        maxItems: 10,
         description: "Additional queries for deep search modes.",
       }),
     ),
     maxAgeHours: Type.Optional(
       Type.Integer({
         minimum: -1,
+        maximum: 720,
         description:
           "Maximum cached content age in hours; -1 disables crawling.",
       }),

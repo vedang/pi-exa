@@ -12,9 +12,12 @@ const FAKE_API_KEY = "exa-tool-test-key-never-real";
 
 interface SchemaNode {
   type?: string;
+  enum?: unknown[];
   const?: unknown;
   minimum?: number;
   maximum?: number;
+  minItems?: number;
+  maxItems?: number;
   anyOf?: SchemaNode[];
   properties?: Record<string, SchemaNode>;
   required?: string[];
@@ -74,8 +77,11 @@ function resultText(result: ToolResult): string {
     .join("\n");
 }
 
-function literals(schema: SchemaNode | undefined): unknown[] {
-  return schema?.anyOf?.map((item) => item.const) ?? [];
+function schemaContainsKey(value: unknown, key: string): boolean {
+  if (value === null || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  if (Object.hasOwn(record, key)) return true;
+  return Object.values(record).some((child) => schemaContainsKey(child, key));
 }
 
 async function execute(
@@ -135,26 +141,39 @@ describe("pi-exa extension", () => {
       ].sort(),
     );
     expect(captureTool().parameters.required).toEqual(["query"]);
-    expect(literals(properties.type)).toEqual([
-      "auto",
-      "fast",
-      "instant",
-      "deep-lite",
-      "deep",
-      "deep-reasoning",
-    ]);
-    expect(literals(properties.category)).toEqual([
-      "company",
-      "people",
-      "publication",
-      "news",
-      "personal site",
-      "financial report",
-    ]);
+    expect(properties.type).toMatchObject({
+      type: "string",
+      enum: ["auto", "fast", "instant", "deep-lite", "deep", "deep-reasoning"],
+    });
+    expect(properties.category).toMatchObject({
+      type: "string",
+      enum: [
+        "company",
+        "people",
+        "publication",
+        "news",
+        "personal site",
+        "financial report",
+      ],
+    });
+    for (const schema of [properties.type, properties.category]) {
+      expect(schemaContainsKey(schema, "anyOf")).toBe(false);
+      expect(schemaContainsKey(schema, "const")).toBe(false);
+    }
     expect(properties.numResults).toMatchObject({
       type: "integer",
       minimum: 1,
       maximum: 100,
+    });
+    expect(properties.additionalQueries).toMatchObject({
+      type: "array",
+      minItems: 1,
+      maxItems: 10,
+    });
+    expect(properties.maxAgeHours).toMatchObject({
+      type: "integer",
+      minimum: -1,
+      maximum: 720,
     });
   });
 
