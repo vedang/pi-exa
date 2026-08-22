@@ -1,5 +1,7 @@
 const EXA_SEARCH_URL = "https://api.exa.ai/search";
 const MAX_ERROR_EXCERPT_LENGTH = 1_000;
+const MAX_SUCCESS_BODY_BYTES = 5 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
 const MAX_DOMAIN_FILTER_ENTRIES = 1_200;
 const MAX_ADDITIONAL_QUERIES = 10;
 const MAX_OUTPUT_SCHEMA_OBJECT_DEPTH = 2;
@@ -30,6 +32,16 @@ const RESTRICTED_CATEGORIES = new Set<ExaCategory>(["company", "people"]);
 
 type ExaSearchType = (typeof SEARCH_TYPES)[number];
 type ExaCategory = (typeof CATEGORIES)[number];
+type AbortKind = "caller" | "timeout";
+
+const SEARCH_TIMEOUT_MS: Record<ExaSearchType, number> = {
+  auto: 60_000,
+  fast: 60_000,
+  instant: 60_000,
+  "deep-lite": 90_000,
+  deep: 150_000,
+  "deep-reasoning": 180_000,
+};
 
 /** Supported inputs for Exa's non-streaming `/search` endpoint. */
 export interface ExaSearchParams {
@@ -53,6 +65,8 @@ export interface ExaSearchParams {
 export interface SearchExaOptions {
   fetch?: typeof fetch;
   signal?: AbortSignal;
+  /** Internal deterministic-test seam; not part of the public tool input. */
+  timeoutMs?: number;
 }
 
 export interface ExaSearchResult {
@@ -128,37 +142,52 @@ export async function searchExa(
     throw new Error("Native fetch is unavailable for Exa search.");
   }
 
-  let response: Response;
+  const timeoutMs = resolveTimeoutMs(options.timeoutMs, request.type);
+  const lifecycle = createRequestLifecycle(options.signal, timeoutMs);
+
   try {
-    response = await fetcher(EXA_SEARCH_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey.value}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(request),
-      signal: options.signal,
-    });
-  } catch (error) {
-    if (isCancellation(error, options.signal)) {
-      throw new Error("Exa search request was cancelled.");
+    throwIfAborted(lifecycle);
+
+    let response: Response;
+    try {
+      // [tag:exa_single_attempt] Search can be billable, so every invocation
+      // performs exactly one HTTP attempt and never retries ambiguous failures.
+      response = await fetcher(EXA_SEARCH_URL, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey.value}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(request),
+        signal: lifecycle.signal,
+      });
+    } catch {
+      if (lifecycle.signal.aborted) throw lifecycleError(lifecycle);
+      throw new Error("Exa search request failed.");
     }
-    throw new Error("Exa search request failed.");
-  }
 
-  if (options.signal?.aborted) {
-    throw new Error("Exa search request was cancelled.");
-  }
+    throwIfAborted(lifecycle);
 
-  if (!isResponse(response)) {
-    throw new Error("Exa returned an invalid response.");
-  }
+    if (!isResponse(response)) {
+      throw new Error("Exa returned an invalid response.");
+    }
 
-  if (!response.ok) {
-    throw new Error(await nonSuccessError(response, apiKey.secrets));
-  }
+    if (!response.ok) {
+      throw new Error(
+        await nonSuccessError(response, apiKey.secrets, lifecycle),
+      );
+    }
 
-  return parseSuccessResponse(response, apiKey.secrets);
+    const result = await parseSuccessResponse(
+      response,
+      apiKey.secrets,
+      lifecycle,
+    );
+    throwIfAborted(lifecycle);
+    return result;
+  } finally {
+    lifecycle.cleanup();
+  }
 }
 
 function buildSearchRequest(params: ExaSearchParams): ExaSearchRequest {
@@ -576,32 +605,99 @@ function addIfDefined<K extends keyof ExaSearchRequest>(
   if (value !== undefined) target[field] = value;
 }
 
-function isCancellation(
-  error: unknown,
-  signal: AbortSignal | undefined,
-): boolean {
-  return (
-    signal?.aborted === true ||
-    (isRecord(error) &&
-      (error.name === "AbortError" || error.name === "CanceledError"))
-  );
+interface RequestLifecycle {
+  signal: AbortSignal;
+  abortKind: () => AbortKind | undefined;
+  cleanup: () => void;
+}
+
+interface BoundedBody {
+  text: string;
+  truncated: boolean;
+}
+
+class SuccessBodyLimitError extends Error {}
+
+function resolveTimeoutMs(
+  override: number | undefined,
+  searchType: ExaSearchType,
+): number {
+  if (override === undefined) return SEARCH_TIMEOUT_MS[searchType];
+  if (!Number.isFinite(override) || override < 0) {
+    throw new Error(
+      "Internal Exa timeout must be a non-negative finite number.",
+    );
+  }
+  return override;
+}
+
+function createRequestLifecycle(
+  callerSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): RequestLifecycle {
+  const controller = new AbortController();
+  let kind: AbortKind | undefined;
+
+  const abort = (nextKind: AbortKind): void => {
+    if (controller.signal.aborted) return;
+    kind = nextKind;
+    controller.abort();
+  };
+  const onCallerAbort = (): void => abort("caller");
+
+  if (callerSignal?.aborted) {
+    abort("caller");
+  } else {
+    callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+  }
+
+  const timer = controller.signal.aborted
+    ? undefined
+    : setTimeout(() => abort("timeout"), timeoutMs);
+
+  return {
+    signal: controller.signal,
+    abortKind: () => kind,
+    cleanup: () => {
+      if (timer !== undefined) clearTimeout(timer);
+      callerSignal?.removeEventListener("abort", onCallerAbort);
+    },
+  };
+}
+
+function lifecycleError(lifecycle: RequestLifecycle): Error {
+  return lifecycle.abortKind() === "timeout"
+    ? new Error("Exa search request timed out.")
+    : new Error("Exa search request was cancelled.");
+}
+
+function throwIfAborted(lifecycle: RequestLifecycle): void {
+  if (lifecycle.signal.aborted) throw lifecycleError(lifecycle);
 }
 
 async function nonSuccessError(
   response: Response,
   secrets: string[],
+  lifecycle: RequestLifecycle,
 ): Promise<string> {
   let responseBody = "";
-  try {
-    responseBody = await response.text();
-  } catch {
-    // HTTP status remains useful when response body cannot be read.
+  if (response.body !== null) {
+    try {
+      responseBody = (
+        await readBoundedBody(
+          response.body,
+          MAX_ERROR_BODY_BYTES,
+          lifecycle,
+          true,
+        )
+      ).text;
+    } catch {
+      if (lifecycle.signal.aborted) throw lifecycleError(lifecycle);
+      // HTTP status remains useful when response body cannot be read.
+    }
   }
 
-  const excerpt = sanitizeErrorText(responseBody, secrets).slice(
-    0,
-    MAX_ERROR_EXCERPT_LENGTH,
-  );
+  const excerpt = errorExcerpt(responseBody, secrets);
   return excerpt
     ? `Exa API request failed with HTTP ${response.status}: ${excerpt}`
     : `Exa API request failed with HTTP ${response.status}.`;
@@ -610,11 +706,24 @@ async function nonSuccessError(
 async function parseSuccessResponse(
   response: Response,
   secrets: string[],
+  lifecycle: RequestLifecycle,
 ): Promise<ExaSearchResponse> {
+  if (response.body === null) {
+    throw new Error("Exa returned an invalid or malformed JSON response.");
+  }
+
   let parsed: unknown;
   try {
-    parsed = JSON.parse(await response.text()) as unknown;
-  } catch {
+    const body = await readBoundedBody(
+      response.body,
+      MAX_SUCCESS_BODY_BYTES,
+      lifecycle,
+      false,
+    );
+    parsed = JSON.parse(body.text) as unknown;
+  } catch (error) {
+    if (lifecycle.signal.aborted) throw lifecycleError(lifecycle);
+    if (error instanceof SuccessBodyLimitError) throw error;
     throw new Error("Exa returned an invalid or malformed JSON response.");
   }
 
@@ -626,7 +735,126 @@ async function parseSuccessResponse(
     throw new Error("Exa returned an invalid or malformed JSON response.");
   }
 
+  throwIfAborted(lifecycle);
   return redactResponse(parsed, secrets) as ExaSearchResponse;
+}
+
+async function readBoundedBody(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number,
+  lifecycle: RequestLifecycle,
+  truncateOnOverflow: boolean,
+): Promise<BoundedBody> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  const chunks: string[] = [];
+  let byteCount = 0;
+  let cancelPromise: Promise<void> | undefined;
+
+  const cancelReader = (): Promise<void> => {
+    cancelPromise ??= reader.cancel().catch(() => undefined);
+    return cancelPromise;
+  };
+
+  try {
+    while (true) {
+      throwIfAborted(lifecycle);
+      const { done, value } = await readWithAbort(
+        reader,
+        lifecycle,
+        cancelReader,
+      );
+      throwIfAborted(lifecycle);
+
+      if (done) {
+        chunks.push(decoder.decode());
+        return { text: chunks.join(""), truncated: false };
+      }
+
+      const nextByteCount = byteCount + value.byteLength;
+      if (nextByteCount > maxBytes) {
+        if (!truncateOnOverflow) {
+          await cancelReader();
+          throw new SuccessBodyLimitError(
+            "Exa success response body exceeded 5 MiB limit.",
+          );
+        }
+
+        const remainingBytes = maxBytes - byteCount;
+        if (remainingBytes > 0) {
+          chunks.push(
+            decoder.decode(value.subarray(0, remainingBytes), { stream: true }),
+          );
+        }
+        chunks.push(decoder.decode());
+        await cancelReader();
+        return { text: chunks.join(""), truncated: true };
+      }
+
+      byteCount = nextByteCount;
+      chunks.push(decoder.decode(value, { stream: true }));
+    }
+  } catch (error) {
+    if (lifecycle.signal.aborted) {
+      await cancelReader();
+      throw lifecycleError(lifecycle);
+    }
+    throw error;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Reader may still be settling after a hostile stream failure.
+    }
+  }
+}
+
+async function readWithAbort(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  lifecycle: RequestLifecycle,
+  cancelReader: () => Promise<void>,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  throwIfAborted(lifecycle);
+
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      void cancelReader();
+      reject(lifecycleError(lifecycle));
+    };
+    lifecycle.signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+  try {
+    return await Promise.race([reader.read(), aborted]);
+  } finally {
+    if (onAbort) lifecycle.signal.removeEventListener("abort", onAbort);
+  }
+}
+
+function errorExcerpt(responseBody: string, secrets: string[]): string {
+  let candidate = responseBody;
+  try {
+    const parsed = JSON.parse(responseBody) as unknown;
+    if (isRecord(parsed) && !Array.isArray(parsed)) {
+      const fields = ["requestId", "error", "tag"]
+        .map((field) => {
+          const value = parsed[field];
+          return typeof value === "string" && value.trim()
+            ? `${field}: ${value}`
+            : undefined;
+        })
+        .filter((value): value is string => value !== undefined);
+      if (fields.length > 0) candidate = fields.join("; ");
+    }
+  } catch {
+    // A bounded plain-text excerpt is the safe fallback.
+  }
+
+  return sanitizeErrorText(candidate, secrets).slice(
+    0,
+    MAX_ERROR_EXCERPT_LENGTH,
+  );
 }
 
 function redactResponse(value: unknown, secrets: string[]): unknown {

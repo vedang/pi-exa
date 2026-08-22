@@ -14,6 +14,52 @@ function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
   });
 }
 
+function streamResponse(
+  chunks: Uint8Array[],
+  init: ResponseInit = {},
+  onCancel?: () => void,
+): Response {
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(chunk);
+        if (!onCancel) controller.close();
+      },
+      cancel() {
+        onCancel?.();
+      },
+    }),
+    { status: 200, ...init },
+  );
+}
+
+function pendingResponse(
+  init: ResponseInit = {},
+  onCancel?: () => void,
+): Response {
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      pull: () => new Promise(() => undefined),
+      cancel() {
+        onCancel?.();
+      },
+    }),
+    { status: 200, ...init },
+  );
+}
+
+function sizedSuccessBody(byteLength: number): Uint8Array {
+  const encoder = new TextEncoder();
+  const prefix = '{"results":[],"padding":"';
+  const suffix = '"}';
+  const paddingLength =
+    byteLength -
+    encoder.encode(prefix).byteLength -
+    encoder.encode(suffix).byteLength;
+  if (paddingLength < 0) throw new Error("Requested body size is too small");
+  return encoder.encode(`${prefix}${"x".repeat(paddingLength)}${suffix}`);
+}
+
 function requestBody(fetchMock: FetchMock): Record<string, unknown> {
   const init = fetchMock.mock.calls[0]?.[1];
   if (typeof init?.body !== "string") {
@@ -40,6 +86,7 @@ describe("searchExa", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
@@ -426,23 +473,195 @@ describe("searchExa", () => {
     },
   );
 
-  it("passes the AbortSignal to fetch and reports cancellation safely", async () => {
+  it("distinguishes caller cancellation from timeout without exposing secrets", async () => {
     const controller = new AbortController();
     controller.abort();
+    const fetchMock = vi.fn<typeof fetch>();
+
+    const error = await searchExa(
+      { query: "Exa" },
+      { fetch: fetchMock, signal: controller.signal, timeoutMs: 10 },
+    ).catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe("Exa search request was cancelled.");
+    expect((error as Error).message).not.toContain(FAKE_API_KEY);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("times out a pending fetch with one request and clears its timer", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("request aborted", "AbortError"));
+          });
+        }),
+    );
+
+    const promise = searchExa(
+      { query: "Exa", type: "instant" },
+      { fetch: fetchMock, timeoutMs: 10 },
+    );
+    const rejection = expect(promise).rejects.toThrow(
+      "Exa search request timed out.",
+    );
+    await vi.advanceTimersByTimeAsync(10);
+
+    await rejection;
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("applies timeout to pending body reads and cancels the reader", async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
     const fetchMock = vi
       .fn<typeof fetch>()
-      .mockImplementation(async (_url, init) => {
-        expect(init?.signal).toBe(controller.signal);
-        throw new DOMException("request aborted", "AbortError");
-      });
+      .mockResolvedValue(pendingResponse({}, cancel));
+
+    const promise = searchExa(
+      { query: "Exa", type: "fast" },
+      { fetch: fetchMock, timeoutMs: 10 },
+    );
+    const rejection = expect(promise).rejects.toThrow(
+      "Exa search request timed out.",
+    );
+    await vi.advanceTimersByTimeAsync(10);
+
+    await rejection;
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("unblocks a pending body read when caller aborts", async () => {
+    const controller = new AbortController();
+    const cancel = vi.fn();
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(pendingResponse({}, cancel));
 
     const promise = searchExa(
       { query: "Exa" },
-      { fetch: fetchMock, signal: controller.signal },
+      { fetch: fetchMock, signal: controller.signal, timeoutMs: 60_000 },
+    );
+    await Promise.resolve();
+    controller.abort();
+
+    await expect(promise).rejects.toThrow("Exa search request was cancelled.");
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("accepts a success body at 5 MiB", async () => {
+    const body = sizedSuccessBody(5 * 1024 * 1024);
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(new Response(body, { status: 200 }));
+
+    const result = await searchExa({ query: "Exa" }, { fetch: fetchMock });
+
+    expect(result.results).toEqual([]);
+  });
+
+  it("rejects and cancels a success body over 5 MiB", async () => {
+    const cancel = vi.fn();
+    const response = streamResponse(
+      [sizedSuccessBody(5 * 1024 * 1024 + 1)],
+      {},
+      cancel,
+    );
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response);
+
+    await expect(
+      searchExa({ query: "Exa" }, { fetch: fetchMock }),
+    ).rejects.toThrow(/5 MiB/i);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("bounds and cancels an error body over 64 KiB", async () => {
+    const cancel = vi.fn();
+    const response = streamResponse(
+      [new TextEncoder().encode(`failure ${"x".repeat(64 * 1024)}`)],
+      { status: 429 },
+      cancel,
+    );
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response);
+
+    const error = await searchExa({ query: "Exa" }, { fetch: fetchMock }).catch(
+      (cause: unknown) => cause,
     );
 
-    await expect(promise).rejects.toThrow(/cancel|abort/i);
-    await expect(promise).rejects.not.toThrow(FAKE_API_KEY);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/HTTP 429/);
+    expect((error as Error).message.length).toBeLessThan(1_500);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("treats body-less success as malformed and body-less failure as status-only", async () => {
+    const successFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(new Response(null, { status: 200 }));
+    const failureFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(new Response(null, { status: 503 }));
+
+    await expect(
+      searchExa({ query: "Exa" }, { fetch: successFetch }),
+    ).rejects.toThrow("Exa returned an invalid or malformed JSON response.");
+    await expect(
+      searchExa({ query: "Exa" }, { fetch: failureFetch }),
+    ).rejects.toThrow("Exa API request failed with HTTP 503.");
+  });
+
+  it.each([429, 500, 502, 503, 504])(
+    "does not retry HTTP %s responses",
+    async (status) => {
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(new Response(null, { status }));
+
+      await expect(
+        searchExa({ query: "Exa" }, { fetch: fetchMock }),
+      ).rejects.toThrow(new RegExp(`HTTP ${status}`));
+      expect(fetchMock).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("does not retry thrown network failures", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockRejectedValue(new Error("socket failed"));
+
+    await expect(
+      searchExa({ query: "Exa" }, { fetch: fetchMock }),
+    ).rejects.toThrow("Exa search request failed.");
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("reads success and error bodies without text or arrayBuffer fallbacks", async () => {
+    const successResponse = jsonResponse({ results: [] });
+    const errorResponse = new Response("failure", { status: 400 });
+    const successText = vi.spyOn(successResponse, "text");
+    const successArrayBuffer = vi.spyOn(successResponse, "arrayBuffer");
+    const errorText = vi.spyOn(errorResponse, "text");
+    const errorArrayBuffer = vi.spyOn(errorResponse, "arrayBuffer");
+
+    await searchExa(
+      { query: "Exa" },
+      { fetch: vi.fn<typeof fetch>().mockResolvedValue(successResponse) },
+    );
+    await expect(
+      searchExa(
+        { query: "Exa" },
+        { fetch: vi.fn<typeof fetch>().mockResolvedValue(errorResponse) },
+      ),
+    ).rejects.toThrow(/HTTP 400/);
+
+    expect(successText).not.toHaveBeenCalled();
+    expect(successArrayBuffer).not.toHaveBeenCalled();
+    expect(errorText).not.toHaveBeenCalled();
+    expect(errorArrayBuffer).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -471,6 +690,7 @@ describe("searchExa", () => {
     expect((error as Error).message).toMatch(/HTTP (400|429)/);
     expect((error as Error).message).not.toContain(FAKE_API_KEY);
     expect((error as Error).message.length).toBeLessThan(1_500);
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it("rejects a non-JSON success response without leaking its body", async () => {
