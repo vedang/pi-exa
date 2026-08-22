@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "vitest";
-import { PI_REGISTRATION_MARKER } from "./fixtures/pi-registration-probe.ts";
+import { PI_REGISTRATION_MARKER } from "./fixtures/pi-registration-probe";
 
 const STARTUP_TIMEOUT_MS = 10_000;
 const TERMINATION_GRACE_MS = 250;
