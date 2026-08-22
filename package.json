@@ -18,7 +18,8 @@
   "pi": {
     "extensions": [
       "./src/index.ts"
-    ]
+    ],
+    "image": "https://raw.githubusercontent.com/vedang/pi-exa/main/images/banner.png"
   },
   "scripts": {
     "format": "make format",

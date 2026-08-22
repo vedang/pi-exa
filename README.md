@@ -1,3 +1,5 @@
+![pi-exa banner](images/banner.png)
+
 # pi-exa
 
 `pi-exa` adds `exa_search`, an [Exa](https://exa.ai) web-search tool, to [Pi](https://pi.dev). It searches Exa's `/search` endpoint with highlights enabled by default, then returns result titles, URLs, dates, authors, highlights, and any grounded structured output that Exa provides.
@@ -13,22 +15,22 @@ Use `exa_search` for current or external information that is not available in yo
 
 Pi packages run extension code with host-process access. Review package source before installing it.
 
-## Load package
+## Install
 
-Local checkout is supported directly; replace path below with this checkout's absolute path.
+Install directly from the [GitHub repository](https://github.com/vedang/pi-exa):
 
 ```bash
 # Install for current Pi user.
-pi install /absolute/path/to/pi-exa.root
+pi install https://github.com/vedang/pi-exa
 
 # Install only for current project. Pi writes .pi/settings.json.
-pi install /absolute/path/to/pi-exa.root -l
+pi install -l https://github.com/vedang/pi-exa
 
 # Load for one Pi run without persisting installation.
-pi -e /absolute/path/to/pi-exa.root
+pi -e https://github.com/vedang/pi-exa
 ```
 
-Local paths are referenced in place, not copied. Project-local packages load after project trust is granted. No public Git repository source is promised for this package.
+Project-local packages load after project trust is granted. Pi clones Git packages and installs their runtime dependencies automatically.
 
 ## Configure Exa authentication
 
