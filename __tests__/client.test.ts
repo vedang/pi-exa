@@ -17,7 +17,7 @@ function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
 function streamResponse(
   chunks: Uint8Array[],
   init: ResponseInit = {},
-  onCancel?: () => void,
+  onCancel?: () => void | PromiseLike<void>,
 ): Response {
   return new Response(
     new ReadableStream<Uint8Array>({
@@ -26,7 +26,7 @@ function streamResponse(
         if (!onCancel) controller.close();
       },
       cancel() {
-        onCancel?.();
+        return onCancel?.();
       },
     }),
     { status: 200, ...init },
@@ -35,13 +35,13 @@ function streamResponse(
 
 function pendingResponse(
   init: ResponseInit = {},
-  onCancel?: () => void,
+  onCancel?: () => void | PromiseLike<void>,
 ): Response {
   return new Response(
     new ReadableStream<Uint8Array>({
       pull: () => new Promise(() => undefined),
       cancel() {
-        onCancel?.();
+        return onCancel?.();
       },
     }),
     { status: 200, ...init },
@@ -113,7 +113,7 @@ describe("searchExa", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
     const [url, init] = fetchMock.mock.calls[0] ?? [];
     expect(url).toBe(SEARCH_URL);
-    expect(init).toMatchObject({ method: "POST" });
+    expect(init).toMatchObject({ method: "POST", redirect: "error" });
     expect(new Headers(init?.headers)).toEqual(
       new Headers({
         Authorization: `Bearer ${FAKE_API_KEY}`,
@@ -273,7 +273,7 @@ describe("searchExa", () => {
     [721, "above maximum"],
     [1.5, "fractional"],
     ["24", "non-number"],
-  ])("rejects %s maxAgeHours (%s) before fetch", async (value) => {
+  ])("rejects %s maxAgeHours (%s) before fetch", async (value, _label) => {
     await expectRejectedBeforeFetch(
       { query: "Exa", maxAgeHours: value },
       /maxAgeHours/i,
@@ -359,7 +359,7 @@ describe("searchExa", () => {
     [{}, "missing root type"],
     [{ type: "string" }, "unsupported root type"],
     [{ type: 1 }, "non-string root type"],
-  ])("rejects output schema with %s (%s)", async (outputSchema) => {
+  ])("rejects output schema with %s (%s)", async (outputSchema, _label) => {
     await expectRejectedBeforeFetch(
       { query: "Exa", outputSchema },
       /outputSchema.*type/i,
@@ -386,7 +386,7 @@ describe("searchExa", () => {
   });
 
   it("rejects output schemas with more than ten total properties", async () => {
-    const rootProperties = Object.fromEntries(
+    const rootProperties: Record<string, unknown> = Object.fromEntries(
       Array.from({ length: 6 }, (_, index) => [
         `root${index}`,
         { type: "string" },
@@ -543,6 +543,29 @@ describe("searchExa", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  it("does not await a hanging reader cancellation after timeout", async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => undefined));
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(pendingResponse({}, cancel));
+    const stillPending = Symbol("still pending");
+
+    const outcome = await Promise.race([
+      searchExa(
+        { query: "Exa", type: "fast" },
+        { fetch: fetchMock, timeoutMs: 1 },
+      ).catch((error: unknown) => error),
+      new Promise<typeof stillPending>((resolve) => {
+        setTimeout(() => resolve(stillPending), 50);
+      }),
+    ]);
+
+    expect(outcome).not.toBe(stillPending);
+    expect(outcome).toBeInstanceOf(Error);
+    expect((outcome as Error).message).toBe("Exa search request timed out.");
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it("unblocks a pending body read when caller aborts", async () => {
     const controller = new AbortController();
     const cancel = vi.fn();
@@ -584,6 +607,31 @@ describe("searchExa", () => {
     await expect(
       searchExa({ query: "Exa" }, { fetch: fetchMock }),
     ).rejects.toThrow(/5 MiB/i);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("does not await hanging cancellation after success overflow", async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => undefined));
+    const response = streamResponse(
+      [sizedSuccessBody(5 * 1024 * 1024 + 1)],
+      {},
+      cancel,
+    );
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response);
+    const stillPending = Symbol("still pending");
+
+    const outcome = await Promise.race([
+      searchExa({ query: "Exa" }, { fetch: fetchMock }).catch(
+        (error: unknown) => error,
+      ),
+      new Promise<typeof stillPending>((resolve) => {
+        setTimeout(() => resolve(stillPending), 50);
+      }),
+    ]);
+
+    expect(outcome).not.toBe(stillPending);
+    expect(outcome).toBeInstanceOf(Error);
+    expect((outcome as Error).message).toMatch(/5 MiB/i);
     expect(cancel).toHaveBeenCalledOnce();
   });
 

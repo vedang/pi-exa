@@ -161,6 +161,7 @@ export async function searchExa(
           "Content-Type": "application/json",
         },
         body: JSON.stringify(request),
+        redirect: "error",
         signal: lifecycle.signal,
       });
     } catch {
@@ -765,11 +766,16 @@ async function readBoundedBody(
   const decoder = new TextDecoder();
   const chunks: string[] = [];
   let byteCount = 0;
-  let cancelPromise: Promise<void> | undefined;
+  let cancelStarted = false;
 
-  const cancelReader = (): Promise<void> => {
-    cancelPromise ??= reader.cancel().catch(() => undefined);
-    return cancelPromise;
+  const cancelReader = (): void => {
+    if (cancelStarted) return;
+    cancelStarted = true;
+    try {
+      void reader.cancel().catch(() => undefined);
+    } catch {
+      // Cancellation is best-effort cleanup and must never delay the outcome.
+    }
   };
 
   try {
@@ -790,7 +796,7 @@ async function readBoundedBody(
       const nextByteCount = byteCount + value.byteLength;
       if (nextByteCount > maxBytes) {
         if (!truncateOnOverflow) {
-          await cancelReader();
+          cancelReader();
           throw new SuccessBodyLimitError(
             "Exa success response body exceeded 5 MiB limit.",
           );
@@ -803,7 +809,7 @@ async function readBoundedBody(
           );
         }
         chunks.push(decoder.decode());
-        await cancelReader();
+        cancelReader();
         return { text: chunks.join(""), truncated: true };
       }
 
@@ -812,7 +818,7 @@ async function readBoundedBody(
     }
   } catch (error) {
     if (lifecycle.signal.aborted) {
-      await cancelReader();
+      cancelReader();
       throw lifecycleError(lifecycle);
     }
     throw error;
@@ -828,8 +834,10 @@ async function readBoundedBody(
 async function readWithAbort(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   lifecycle: RequestLifecycle,
-  cancelReader: () => Promise<void>,
-): Promise<ReadableStreamReadResult<Uint8Array>> {
+  cancelReader: () => void,
+): Promise<
+  Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>>
+> {
   throwIfAborted(lifecycle);
 
   let onAbort: (() => void) | undefined;
