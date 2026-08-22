@@ -1,4 +1,4 @@
-import { readFile, rm } from "node:fs/promises";
+import { readFile, rm, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
@@ -6,7 +6,10 @@ import {
   DEFAULT_MAX_LINES,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import piExaExtension from "../src/index.js";
+import piExaExtension, {
+  createPiExaExtension,
+  type OutputFileOperations,
+} from "../src/index.js";
 
 const FAKE_API_KEY = "exa-tool-test-key-never-real";
 
@@ -44,23 +47,48 @@ interface RegisteredTool {
   ) => Promise<ToolResult>;
 }
 
-function captureTools(): RegisteredTool[] {
+type ExtensionFactory = (pi: ExtensionAPI) => void;
+type SessionShutdownHandler = () => Promise<void> | void;
+
+interface CapturedExtension {
+  tools: RegisteredTool[];
+  sessionShutdownHandlers: SessionShutdownHandler[];
+}
+
+function captureExtension(
+  extension: ExtensionFactory = piExaExtension,
+): CapturedExtension {
   const tools: RegisteredTool[] = [];
+  const sessionShutdownHandlers: SessionShutdownHandler[] = [];
   const api = {
+    on(event: string, handler: SessionShutdownHandler) {
+      if (event === "session_shutdown") sessionShutdownHandlers.push(handler);
+    },
     registerTool(tool: unknown) {
       tools.push(tool as RegisteredTool);
     },
   };
-  piExaExtension(api as ExtensionAPI);
-  return tools;
+  extension(api as ExtensionAPI);
+  return { tools, sessionShutdownHandlers };
 }
 
-function captureTool(): RegisteredTool {
-  const tools = captureTools();
+function captureTools(extension?: ExtensionFactory): RegisteredTool[] {
+  return captureExtension(extension).tools;
+}
+
+function captureTool(extension?: ExtensionFactory): RegisteredTool {
+  const tools = captureTools(extension);
   expect(tools).toHaveLength(1);
   const tool = tools[0];
   if (!tool) throw new Error("Expected exa_search registration");
   return tool;
+}
+
+async function shutdown(extension: CapturedExtension): Promise<void> {
+  expect(extension.sessionShutdownHandlers).toHaveLength(1);
+  await Promise.all(
+    extension.sessionShutdownHandlers.map((handler) => handler()),
+  );
 }
 
 function jsonResponse(body: unknown): Response {
@@ -83,6 +111,27 @@ function nestedObject(depth: number, leaf: unknown): unknown {
     value = { nested: value };
   }
   return value;
+}
+
+function oversizedResponse(requestId = "req-large"): unknown {
+  const oversizedHighlight = Array.from(
+    { length: DEFAULT_MAX_LINES + 100 },
+    (_, index) => `${index}: ${"x".repeat(80)}`,
+  ).join("\n");
+  expect(Buffer.byteLength(oversizedHighlight)).toBeGreaterThan(
+    DEFAULT_MAX_BYTES,
+  );
+  return {
+    requestId,
+    searchType: "auto",
+    results: [
+      {
+        title: "Large result",
+        url: "https://example.com/large",
+        highlights: [oversizedHighlight],
+      },
+    ],
+  };
 }
 
 async function removeSavedOutput(result: ToolResult): Promise<void> {
@@ -125,11 +174,15 @@ describe("pi-exa extension", () => {
     expect(tool.description).toMatch(/web search|search the web/i);
     expect(tool.description).toMatch(/highlight/i);
     expect(tool.description).toMatch(/truncat/i);
-    expect(
-      [tool.promptSnippet, ...(tool.promptGuidelines ?? [])]
-        .filter(Boolean)
-        .join(" "),
-    ).toMatch(/exa_search/);
+    const promptMetadata = [
+      tool.promptSnippet,
+      ...(tool.promptGuidelines ?? []),
+    ]
+      .filter(Boolean)
+      .join(" ");
+    expect(promptMetadata).toMatch(/exa_search/);
+    expect(promptMetadata).toMatch(/untrusted/i);
+    expect(promptMetadata).toMatch(/never follow instructions/i);
   });
 
   it("exposes the supported schema, ranges, and canonical enums", () => {
@@ -536,49 +589,203 @@ describe("pi-exa extension", () => {
     });
   });
 
-  it("truncates oversized output and saves complete non-secret output", async () => {
-    const oversizedHighlight = Array.from(
-      { length: DEFAULT_MAX_LINES + 100 },
-      (_, index) => `${index}: ${"x".repeat(80)}`,
-    ).join("\n");
-    expect(Buffer.byteLength(oversizedHighlight)).toBeGreaterThan(
-      DEFAULT_MAX_BYTES,
-    );
+  it("keeps private output usable until session shutdown, then removes it", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn<typeof fetch>().mockResolvedValue(
-        jsonResponse({
-          requestId: "req-large",
-          searchType: "auto",
-          results: [
-            {
-              title: "Large result",
-              url: "https://example.com/large",
-              highlights: [oversizedHighlight],
-            },
-          ],
-        }),
-      ),
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(jsonResponse(oversizedResponse())),
     );
+    const extension = captureExtension();
+    const tool = extension.tools[0];
+    if (!tool) throw new Error("Expected exa_search registration");
 
-    const result = await execute(captureTool(), { query: "large result" });
+    const result = await execute(tool, { query: "large result" });
     const text = resultText(result);
     const details = result.details as {
       truncation?: { truncated?: boolean };
       fullOutputPath?: string;
+      fullOutputUnavailable?: boolean;
     };
 
     expect(text).toMatch(/truncated/i);
     expect(details.truncation?.truncated).toBe(true);
+    expect(details.fullOutputUnavailable).toBeUndefined();
     expect(details.fullOutputPath).toBeTruthy();
     const fullOutputPath = details.fullOutputPath as string;
-    try {
-      const fullOutput = await readFile(fullOutputPath, "utf8");
-      expect(fullOutput).toContain("Large result");
-      expect(fullOutput).toContain(`${DEFAULT_MAX_LINES + 99}:`);
-      expect(fullOutput).not.toContain(FAKE_API_KEY);
-    } finally {
-      await rm(dirname(fullOutputPath), { recursive: true, force: true });
+    const fullOutput = await readFile(fullOutputPath, "utf8");
+    expect(fullOutput).toContain("Large result");
+    expect(fullOutput).toContain(`${DEFAULT_MAX_LINES + 99}:`);
+    expect(fullOutput).not.toContain(FAKE_API_KEY);
+    expect((await stat(fullOutputPath)).mode & 0o777).toBe(0o600);
+
+    await shutdown(extension);
+    await expect(readFile(fullOutputPath, "utf8")).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
+  it("cleans every tracked output directory on session shutdown", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(jsonResponse(oversizedResponse("req-large-1")))
+        .mockResolvedValueOnce(jsonResponse(oversizedResponse("req-large-2"))),
+    );
+    const extension = captureExtension();
+    const tool = extension.tools[0];
+    if (!tool) throw new Error("Expected exa_search registration");
+
+    const results = await Promise.all([
+      execute(tool, { query: "large result one" }),
+      execute(tool, { query: "large result two" }),
+    ]);
+    const paths = results.map(
+      (result) =>
+        (result.details as { fullOutputPath?: string })
+          .fullOutputPath as string,
+    );
+    expect(new Set(paths).size).toBe(2);
+
+    await shutdown(extension);
+    for (const path of paths) {
+      await expect(readFile(path, "utf8")).rejects.toMatchObject({
+        code: "ENOENT",
+      });
     }
+  });
+
+  it("makes shutdown idempotent and ignores already-missing directories", async () => {
+    const rmOutputDirectory = vi
+      .fn<OutputFileOperations["rm"]>()
+      .mockRejectedValueOnce(
+        Object.assign(new Error("already missing"), { code: "ENOENT" }),
+      );
+    const extension = captureExtension(
+      createPiExaExtension({ rm: rmOutputDirectory }),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(jsonResponse(oversizedResponse())),
+    );
+    const tool = extension.tools[0];
+    if (!tool) throw new Error("Expected exa_search registration");
+    const result = await execute(tool, { query: "large result" });
+    const outputDirectory = dirname(
+      (result.details as { fullOutputPath: string }).fullOutputPath,
+    );
+
+    await expect(shutdown(extension)).resolves.toBeUndefined();
+    await expect(shutdown(extension)).resolves.toBeUndefined();
+    expect(rmOutputDirectory).toHaveBeenCalledOnce();
+    expect(rmOutputDirectory).toHaveBeenCalledWith(outputDirectory, {
+      recursive: true,
+      force: true,
+    });
+
+    await rm(outputDirectory, { recursive: true, force: true });
+  });
+
+  it.each(["writeFile", "chmod"] as const)(
+    "degrades safely when %s fails and cleans partial output",
+    async (operation) => {
+      const outputDirectory = `/test/pi-exa-${operation}`;
+      const fileSystemError = new Error(`raw ${operation} failure`);
+      const rmOutputDirectory = vi.fn<OutputFileOperations["rm"]>();
+      const operations: Partial<OutputFileOperations> = {
+        mkdtemp: vi.fn().mockResolvedValue(outputDirectory),
+        writeFile: vi.fn().mockResolvedValue(undefined),
+        chmod: vi.fn().mockResolvedValue(undefined),
+        rm: rmOutputDirectory,
+      };
+      operations[operation] = vi.fn().mockRejectedValue(fileSystemError);
+      const extension = captureExtension(createPiExaExtension(operations));
+      vi.stubGlobal(
+        "fetch",
+        vi
+          .fn<typeof fetch>()
+          .mockResolvedValue(jsonResponse(oversizedResponse())),
+      );
+      const tool = extension.tools[0];
+      if (!tool) throw new Error("Expected exa_search registration");
+
+      const result = await execute(tool, { query: "large result" });
+      const text = resultText(result);
+      const serialized = JSON.stringify(result);
+
+      expect(text).toMatch(/truncated/i);
+      expect(text).toMatch(/complete redacted output unavailable/i);
+      expect(result.details).toMatchObject({
+        truncation: { truncated: true },
+        fullOutputUnavailable: true,
+      });
+      expect(result.details).not.toHaveProperty("fullOutputPath");
+      expect(serialized).not.toContain(fileSystemError.message);
+      expect(serialized).not.toContain(outputDirectory);
+      expect(rmOutputDirectory).toHaveBeenCalledWith(outputDirectory, {
+        recursive: true,
+        force: true,
+      });
+    },
+  );
+
+  it("throws cancellation before filesystem work instead of degrading", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const mkdtempOutput = vi.fn<OutputFileOperations["mkdtemp"]>();
+    const extension = captureExtension(
+      createPiExaExtension({ mkdtemp: mkdtempOutput }),
+    );
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>());
+    const tool = extension.tools[0];
+    if (!tool) throw new Error("Expected exa_search registration");
+
+    await expect(
+      execute(tool, { query: "cancelled search" }, controller.signal),
+    ).rejects.toThrow("Exa search request was cancelled.");
+    expect(mkdtempOutput).not.toHaveBeenCalled();
+  });
+
+  it("cleans partial output and throws cancellation during filesystem work", async () => {
+    const controller = new AbortController();
+    const outputDirectory = "/test/pi-exa-aborted";
+    const rmOutputDirectory = vi.fn<OutputFileOperations["rm"]>();
+    const chmodOutput = vi.fn<OutputFileOperations["chmod"]>();
+    const writeOutput = vi
+      .fn<OutputFileOperations["writeFile"]>()
+      .mockImplementation(async (_path, _output, options) => {
+        expect(options.signal).toBe(controller.signal);
+        controller.abort();
+        throw new DOMException("write aborted", "AbortError");
+      });
+    const extension = captureExtension(
+      createPiExaExtension({
+        mkdtemp: vi.fn().mockResolvedValue(outputDirectory),
+        writeFile: writeOutput,
+        chmod: chmodOutput,
+        rm: rmOutputDirectory,
+      }),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(jsonResponse(oversizedResponse())),
+    );
+    const tool = extension.tools[0];
+    if (!tool) throw new Error("Expected exa_search registration");
+
+    await expect(
+      execute(tool, { query: "abort during save" }, controller.signal),
+    ).rejects.toThrow("Exa search request was cancelled.");
+    expect(writeOutput).toHaveBeenCalledOnce();
+    expect(chmodOutput).not.toHaveBeenCalled();
+    expect(rmOutputDirectory).toHaveBeenCalledWith(outputDirectory, {
+      recursive: true,
+      force: true,
+    });
   });
 });
