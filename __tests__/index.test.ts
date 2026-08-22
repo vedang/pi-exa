@@ -77,6 +77,20 @@ function resultText(result: ToolResult): string {
     .join("\n");
 }
 
+function nestedObject(depth: number, leaf: unknown): unknown {
+  let value = leaf;
+  for (let index = 0; index < depth; index += 1) {
+    value = { nested: value };
+  }
+  return value;
+}
+
+async function removeSavedOutput(result: ToolResult): Promise<void> {
+  const path = (result.details as { fullOutputPath?: string } | undefined)
+    ?.fullOutputPath;
+  if (path) await rm(dirname(path), { recursive: true, force: true });
+}
+
 function schemaContainsKey(value: unknown, key: string): boolean {
   if (value === null || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
@@ -395,6 +409,110 @@ describe("pi-exa extension", () => {
     expect(serialized).toContain("grounding");
     expect(serialized).toContain("https://example.com/official");
     expect(serialized).toContain("high");
+  });
+
+  it("omits only over-depth structured content and keeps results and grounding", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(
+        jsonResponse({
+          requestId: "req-deep-content",
+          results: [
+            {
+              title: "Visible raw result",
+              url: "https://example.com/raw",
+              highlights: ["Raw evidence remains visible."],
+            },
+          ],
+          output: {
+            content: nestedObject(33, "omit this"),
+            grounding: [
+              {
+                field: "summary",
+                citations: [{ title: "Visible citation" }],
+              },
+            ],
+          },
+        }),
+      ),
+    );
+
+    const result = await execute(captureTool(), { query: "deep content" });
+    const text = resultText(result);
+
+    expect(text).toContain("Visible raw result");
+    expect(text).toContain("Raw evidence remains visible.");
+    expect(text).toContain(
+      "Structured output content omitted: exceeded safe formatting limits.",
+    );
+    expect(text).toContain("Visible citation");
+    expect(text).not.toContain("omit this");
+  });
+
+  it("omits only over-wide grounding and keeps results and structured content", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(
+        jsonResponse({
+          requestId: "req-wide-grounding",
+          results: [
+            {
+              title: "Visible source",
+              url: "https://example.com/visible",
+            },
+          ],
+          output: {
+            content: { summary: "Visible structured summary" },
+            grounding: Array.from({ length: 20_001 }, () => null),
+          },
+        }),
+      ),
+    );
+
+    const result = await execute(captureTool(), { query: "wide grounding" });
+    try {
+      const text = resultText(result);
+      expect(text).toContain("Visible source");
+      expect(text).toContain("Visible structured summary");
+      expect(text).toContain(
+        "Structured output grounding omitted: exceeded safe formatting limits.",
+      );
+    } finally {
+      await removeSavedOutput(result);
+    }
+  });
+
+  it("sorts valid structured content deterministically", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(
+        jsonResponse({
+          results: [],
+          output: {
+            content: {
+              zeta: { beta: 2, alpha: 1 },
+              alpha: [{ delta: 4, charlie: 3 }],
+            },
+          },
+        }),
+      ),
+    );
+
+    const result = await execute(captureTool(), { query: "sorted output" });
+
+    expect(resultText(result)).toContain(`Structured output content:
+{
+  "alpha": [
+    {
+      "charlie": 3,
+      "delta": 4
+    }
+  ],
+  "zeta": {
+    "alpha": 1,
+    "beta": 2
+  }
+}`);
   });
 
   it("returns a successful readable result when Exa finds nothing", async () => {

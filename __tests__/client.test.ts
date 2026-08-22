@@ -60,6 +60,14 @@ function sizedSuccessBody(byteLength: number): Uint8Array {
   return encoder.encode(`${prefix}${"x".repeat(paddingLength)}${suffix}`);
 }
 
+function nestedObject(depth: number, leaf: unknown): unknown {
+  let value = leaf;
+  for (let index = 0; index < depth; index += 1) {
+    value = { nested: value };
+  }
+  return value;
+}
+
 function requestBody(fetchMock: FetchMock): Record<string, unknown> {
   const init = fetchMock.mock.calls[0]?.[1];
   if (typeof init?.body !== "string") {
@@ -707,6 +715,103 @@ describe("searchExa", () => {
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toMatch(/invalid|malformed|JSON/i);
     expect((error as Error).message).not.toContain(FAKE_API_KEY);
+  });
+
+  it("rejects an excessively deep response tree with a fixed safe error", async () => {
+    const response = new Response("{}", { status: 200 });
+    vi.spyOn(JSON, "parse").mockReturnValue({
+      results: [],
+      extra: nestedObject(20_000, `hidden ${FAKE_API_KEY}`),
+    });
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response);
+
+    const error = await searchExa({ query: "Exa" }, { fetch: fetchMock }).catch(
+      (cause: unknown) => cause,
+    );
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe(
+      "Exa returned an invalid or malformed JSON response.",
+    );
+    expect((error as Error).message).not.toContain(FAKE_API_KEY);
+  });
+
+  it("rejects an excessively wide response tree with a fixed safe error", async () => {
+    const response = new Response("{}", { status: 200 });
+    vi.spyOn(JSON, "parse").mockReturnValue({
+      results: [],
+      extra: Array.from({ length: 100_001 }, () => null),
+    });
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response);
+
+    await expect(
+      searchExa({ query: "Exa" }, { fetch: fetchMock }),
+    ).rejects.toThrow("Exa returned an invalid or malformed JSON response.");
+  });
+
+  it("redacts configured and trimmed API key variants throughout a response", async () => {
+    const configuredKey = `  ${FAKE_API_KEY}\n`;
+    vi.stubEnv("EXA_API_KEY", configuredKey);
+    const response = {
+      requestId: `request-${FAKE_API_KEY}`,
+      results: [
+        {
+          title: `Title ${configuredKey}`,
+          url: "https://example.com/source",
+          highlights: [`Highlight ${FAKE_API_KEY}`],
+          [`result-${FAKE_API_KEY}`]: `value ${configuredKey}`,
+        },
+      ],
+      output: {
+        content: { answer: `Answer ${FAKE_API_KEY}` },
+        grounding: [
+          {
+            field: "answer",
+            citations: [
+              {
+                url: "https://example.com/citation",
+                title: `Citation ${configuredKey}`,
+                [`citation-${FAKE_API_KEY}`]: configuredKey,
+              },
+            ],
+          },
+        ],
+      },
+      [`extra-${FAKE_API_KEY}`]: { nested: configuredKey },
+    };
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(jsonResponse(response));
+
+    const result = await searchExa({ query: "Exa" }, { fetch: fetchMock });
+    const serialized = JSON.stringify(result);
+
+    expect(serialized).not.toContain(FAKE_API_KEY);
+    expect(serialized).toContain("[REDACTED]");
+    expect(Object.keys(result)).toContain("extra-[REDACTED]");
+    expect(result).toMatchObject({
+      requestId: "request-[REDACTED]",
+      results: [
+        {
+          title: "Title [REDACTED]",
+          highlights: ["Highlight [REDACTED]"],
+          "result-[REDACTED]": "value [REDACTED]",
+        },
+      ],
+      output: {
+        content: { answer: "Answer [REDACTED]" },
+        grounding: [
+          {
+            citations: [
+              {
+                title: "Citation [REDACTED]",
+                "citation-[REDACTED]": "[REDACTED]",
+              },
+            ],
+          },
+        ],
+      },
+    });
   });
 
   it("preserves current and deprecated search type metadata", async () => {

@@ -2,6 +2,8 @@ const EXA_SEARCH_URL = "https://api.exa.ai/search";
 const MAX_ERROR_EXCERPT_LENGTH = 1_000;
 const MAX_SUCCESS_BODY_BYTES = 5 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES = 64 * 1024;
+const MAX_RESPONSE_TREE_DEPTH = 64;
+const MAX_RESPONSE_TREE_NODES = 100_000;
 const MAX_DOMAIN_FILTER_ENTRIES = 1_200;
 const MAX_ADDITIONAL_QUERIES = 10;
 const MAX_OUTPUT_SCHEMA_OBJECT_DEPTH = 2;
@@ -735,8 +737,22 @@ async function parseSuccessResponse(
     throw new Error("Exa returned an invalid or malformed JSON response.");
   }
 
+  let redacted: unknown;
+  try {
+    assertResponseTreeWithinBudget(parsed);
+    // [tag:exa_secret_redaction] Clone iteratively so configured and trimmed
+    // key variants cannot survive in response keys or string values.
+    redacted = redactResponse(parsed, secrets);
+  } catch {
+    throw new Error("Exa returned an invalid or malformed JSON response.");
+  }
+
+  if (!isRecord(redacted) || !Array.isArray(redacted.results)) {
+    throw new Error("Exa returned an invalid or malformed JSON response.");
+  }
+
   throwIfAborted(lifecycle);
-  return redactResponse(parsed, secrets) as ExaSearchResponse;
+  return redacted as ExaSearchResponse;
 }
 
 async function readBoundedBody(
@@ -857,18 +873,147 @@ function errorExcerpt(responseBody: string, secrets: string[]): string {
   );
 }
 
-function redactResponse(value: unknown, secrets: string[]): unknown {
-  if (typeof value === "string") return redactText(value, secrets);
-  if (Array.isArray(value))
-    return value.map((item) => redactResponse(item, secrets));
-  if (!isRecord(value)) return value;
+function assertResponseTreeWithinBudget(value: unknown): void {
+  const activePath = new Set<object>();
+  const stack: Array<
+    | { value: unknown; depth: number; exit?: false }
+    | { value: object; depth: number; exit: true }
+  > = [{ value, depth: isRecord(value) ? 1 : 0 }];
+  let visitedNodes = 0;
 
-  return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => [
-      redactText(key, secrets),
-      redactResponse(item, secrets),
-    ]),
-  );
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (!frame) continue;
+
+    if (frame.exit) {
+      activePath.delete(frame.value);
+      continue;
+    }
+
+    visitedNodes += 1;
+    if (visitedNodes > MAX_RESPONSE_TREE_NODES) {
+      throw new Error("Response tree node budget exceeded.");
+    }
+
+    const current = frame.value;
+    if (!isRecord(current)) continue;
+    if (frame.depth > MAX_RESPONSE_TREE_DEPTH) {
+      throw new Error("Response tree depth budget exceeded.");
+    }
+    if (activePath.has(current)) {
+      throw new Error("Response tree must be acyclic.");
+    }
+
+    activePath.add(current);
+    stack.push({ value: current, depth: frame.depth, exit: true });
+
+    const children = Array.isArray(current) ? current : Object.values(current);
+    for (let index = children.length - 1; index >= 0; index -= 1) {
+      const child = children[index];
+      stack.push({
+        value: child,
+        depth: isRecord(child) ? frame.depth + 1 : frame.depth,
+      });
+    }
+  }
+}
+
+function redactResponse(value: unknown, secrets: string[]): unknown {
+  type CloneTarget = unknown[] | Record<string, unknown>;
+  interface CloneFrame {
+    value: unknown;
+    parent: CloneTarget;
+    key: string | number;
+    depth: number;
+  }
+
+  const holder: Record<string, unknown> = {};
+  const stack: CloneFrame[] = [
+    {
+      value,
+      parent: holder,
+      key: "value",
+      depth: isRecord(value) ? 1 : 0,
+    },
+  ];
+  let visitedNodes = 0;
+
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (!frame) continue;
+
+    visitedNodes += 1;
+    if (visitedNodes > MAX_RESPONSE_TREE_NODES) {
+      throw new Error("Response clone node budget exceeded.");
+    }
+
+    if (typeof frame.value === "string") {
+      assignCloneValue(
+        frame.parent,
+        frame.key,
+        redactText(frame.value, secrets),
+      );
+      continue;
+    }
+    if (!isRecord(frame.value)) {
+      assignCloneValue(frame.parent, frame.key, frame.value);
+      continue;
+    }
+    if (frame.depth > MAX_RESPONSE_TREE_DEPTH) {
+      throw new Error("Response clone depth budget exceeded.");
+    }
+
+    if (Array.isArray(frame.value)) {
+      const clone = new Array<unknown>(frame.value.length);
+      assignCloneValue(frame.parent, frame.key, clone);
+      for (let index = frame.value.length - 1; index >= 0; index -= 1) {
+        if (!(index in frame.value)) continue;
+        const child = frame.value[index];
+        stack.push({
+          value: child,
+          parent: clone,
+          key: index,
+          depth: isRecord(child) ? frame.depth + 1 : frame.depth,
+        });
+      }
+      continue;
+    }
+
+    const clone: Record<string, unknown> = {};
+    assignCloneValue(frame.parent, frame.key, clone);
+    const entries = Object.entries(frame.value);
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      const entry = entries[index];
+      if (!entry) continue;
+      const [key, child] = entry;
+      stack.push({
+        value: child,
+        parent: clone,
+        key: redactText(key, secrets),
+        depth: isRecord(child) ? frame.depth + 1 : frame.depth,
+      });
+    }
+  }
+
+  return holder.value;
+}
+
+function assignCloneValue(
+  parent: unknown[] | Record<string, unknown>,
+  key: string | number,
+  value: unknown,
+): void {
+  if (Array.isArray(parent) && typeof key === "number") {
+    parent[key] = value;
+    return;
+  }
+
+  Object.defineProperty(parent, key, {
+    value,
+    configurable: true,
+    enumerable: true,
+    writable: true,
+  });
 }
 
 function sanitizeErrorText(value: string, secrets: string[]): string {

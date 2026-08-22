@@ -38,6 +38,8 @@ const CATEGORIES = [
 
 const MAX_COST_METADATA_DEPTH = 4;
 const MAX_COST_METADATA_NODES = 128;
+const MAX_STRUCTURED_OUTPUT_DEPTH = 32;
+const MAX_STRUCTURED_OUTPUT_NODES = 20_000;
 
 const ExaSearchParameters = Type.Object(
   {
@@ -202,12 +204,12 @@ function formatResponse(response: ExaSearchResponse): string {
   if (response.output && typeof response.output === "object") {
     if ("content" in response.output) {
       sections.push(
-        `Structured output content:\n${stableStringify(response.output.content)}`,
+        formatStructuredSection("content", response.output.content),
       );
     }
     if (Array.isArray(response.output.grounding)) {
       sections.push(
-        `grounding:\n${stableStringify(response.output.grounding)}`,
+        formatStructuredSection("grounding", response.output.grounding),
       );
     }
   }
@@ -241,6 +243,66 @@ function formatResult(result: ExaSearchResult, index: number): string {
   }
 
   return lines.join("\n");
+}
+
+function formatStructuredSection(
+  section: "content" | "grounding",
+  value: unknown,
+): string {
+  const heading = section === "content" ? "Structured output content" : section;
+  const omission = `Structured output ${section} omitted: exceeded safe formatting limits.`;
+
+  if (!structuredOutputWithinBudget(value)) return omission;
+
+  try {
+    return `${heading}:\n${stableStringify(value)}`;
+  } catch {
+    return omission;
+  }
+}
+
+function structuredOutputWithinBudget(value: unknown): boolean {
+  const activePath = new Set<object>();
+  const stack: Array<
+    | { value: unknown; depth: number; exit?: false }
+    | { value: object; depth: number; exit: true }
+  > = [{ value, depth: isRecord(value) || Array.isArray(value) ? 1 : 0 }];
+  let visitedNodes = 0;
+
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (!frame) continue;
+
+    if (frame.exit) {
+      activePath.delete(frame.value);
+      continue;
+    }
+
+    visitedNodes += 1;
+    if (visitedNodes > MAX_STRUCTURED_OUTPUT_NODES) return false;
+
+    const current = frame.value;
+    if (current === null || typeof current !== "object") continue;
+    if (frame.depth > MAX_STRUCTURED_OUTPUT_DEPTH) return false;
+    if (activePath.has(current)) return false;
+
+    activePath.add(current);
+    stack.push({ value: current, depth: frame.depth, exit: true });
+
+    const children = Array.isArray(current) ? current : Object.values(current);
+    for (let index = children.length - 1; index >= 0; index -= 1) {
+      const child = children[index];
+      stack.push({
+        value: child,
+        depth:
+          child !== null && typeof child === "object"
+            ? frame.depth + 1
+            : frame.depth,
+      });
+    }
+  }
+
+  return true;
 }
 
 function stableStringify(value: unknown): string {
@@ -325,6 +387,8 @@ function formatTruncationNotice(
   return `\n\n[Output truncated: showing ${truncation.outputLines} of ${truncation.totalLines} lines (${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}). ${omittedLines} lines (${formatSize(omittedBytes)}) omitted. Complete redacted output saved to private file: ${fullOutputPath}]`;
 }
 
+// [tag:exa_secret_redaction] Keep a final model-visible scrub as defense in
+// depth even though the client already redacts every response key and string.
 function redactConfiguredApiKey(value: string): string {
   const configured = process.env.EXA_API_KEY ?? "";
   const secrets = new Set([configured, configured.trim()]);
