@@ -3,3 +3,4 @@
 .pi-subagents/
 .pi/extensions/simplify-code.json
 node_modules/
+.pi/subagents/
