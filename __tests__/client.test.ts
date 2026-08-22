@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { searchExa } from "../src/client.js";
+import { type ExaSearchParams, searchExa } from "../src/client.js";
 
 const FAKE_API_KEY = "exa-test-key-never-real";
 const SEARCH_URL = "https://api.exa.ai/search";
@@ -20,6 +20,18 @@ function requestBody(fetchMock: FetchMock): Record<string, unknown> {
     throw new Error("Expected search request to have a JSON string body");
   }
   return JSON.parse(init.body) as Record<string, unknown>;
+}
+
+async function expectRejectedBeforeFetch(
+  params: Record<string, unknown>,
+  pattern: RegExp,
+): Promise<void> {
+  const fetchMock = vi.fn<typeof fetch>();
+
+  await expect(
+    searchExa(params as unknown as ExaSearchParams, { fetch: fetchMock }),
+  ).rejects.toThrow(pattern);
+  expect(fetchMock).not.toHaveBeenCalled();
 }
 
 describe("searchExa", () => {
@@ -200,6 +212,195 @@ describe("searchExa", () => {
       expect(fetchMock).not.toHaveBeenCalled();
     },
   );
+
+  it.each([
+    [-2, "below minimum"],
+    [721, "above maximum"],
+    [1.5, "fractional"],
+    ["24", "non-number"],
+  ])("rejects %s maxAgeHours (%s) before fetch", async (value) => {
+    await expectRejectedBeforeFetch(
+      { query: "Exa", maxAgeHours: value },
+      /maxAgeHours/i,
+    );
+  });
+
+  it.each([-1, 0, 720])("accepts maxAgeHours boundary %s", async (value) => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(jsonResponse({ results: [] }));
+
+    await searchExa({ query: "Exa", maxAgeHours: value }, { fetch: fetchMock });
+
+    expect(requestBody(fetchMock).contents).toEqual({
+      highlights: true,
+      maxAgeHours: value,
+    });
+  });
+
+  it.each([
+    [[], "empty"],
+    [Array.from({ length: 11 }, (_, index) => `query ${index}`), "too long"],
+    [["valid", "   "], "blank entry"],
+  ])("rejects %s additionalQueries (%s) before fetch", async (value) => {
+    await expectRejectedBeforeFetch(
+      { query: "Exa", type: "deep", additionalQueries: value },
+      /additionalQueries/i,
+    );
+  });
+
+  it.each([1, 10])(
+    "accepts %s additionalQueries in deep mode",
+    async (length) => {
+      const additionalQueries = Array.from(
+        { length },
+        (_, index) => `query ${index}`,
+      );
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(jsonResponse({ results: [] }));
+
+      await searchExa(
+        { query: "Exa", type: "deep", additionalQueries },
+        { fetch: fetchMock },
+      );
+
+      expect(requestBody(fetchMock).additionalQueries).toEqual(
+        additionalQueries,
+      );
+    },
+  );
+
+  it.each([
+    ["2025-02-29", "impossible date"],
+    ["2025-01-01T12:00:00", "timestamp without timezone"],
+    ["2025-01-01T12:00Z", "timestamp without seconds"],
+    ["2025-01-01T12:00:00+24:00", "invalid timezone offset"],
+  ])("rejects invalid publication date %s (%s)", async (value) => {
+    await expectRejectedBeforeFetch(
+      { query: "Exa", startPublishedDate: value },
+      /startPublishedDate/i,
+    );
+  });
+
+  it.each([
+    ["2024-02-29", "date-only"],
+    ["2025-01-01T12:34:56Z", "UTC timestamp"],
+    ["2025-01-01T12:34:56.123+05:30", "offset timestamp"],
+  ])("accepts publication date %s (%s)", async (value) => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(jsonResponse({ results: [] }));
+
+    await searchExa(
+      { query: "Exa", endPublishedDate: value },
+      { fetch: fetchMock },
+    );
+
+    expect(requestBody(fetchMock).endPublishedDate).toBe(value);
+  });
+
+  it.each([
+    [{}, "missing root type"],
+    [{ type: "string" }, "unsupported root type"],
+    [{ type: 1 }, "non-string root type"],
+  ])("rejects output schema with %s (%s)", async (outputSchema) => {
+    await expectRejectedBeforeFetch(
+      { query: "Exa", outputSchema },
+      /outputSchema.*type/i,
+    );
+  });
+
+  it("rejects output schema object nesting deeper than two levels", async () => {
+    const outputSchema = {
+      type: "object",
+      properties: {
+        child: {
+          type: "object",
+          properties: {
+            grandchild: { type: "object", properties: {} },
+          },
+        },
+      },
+    };
+
+    await expectRejectedBeforeFetch(
+      { query: "Exa", outputSchema },
+      /outputSchema.*depth/i,
+    );
+  });
+
+  it("rejects output schemas with more than ten total properties", async () => {
+    const rootProperties = Object.fromEntries(
+      Array.from({ length: 6 }, (_, index) => [
+        `root${index}`,
+        { type: "string" },
+      ]),
+    );
+    const nestedProperties = Object.fromEntries(
+      Array.from({ length: 5 }, (_, index) => [
+        `nested${index}`,
+        { type: "string" },
+      ]),
+    );
+    rootProperties.child = {
+      type: "object",
+      properties: nestedProperties,
+    };
+
+    await expectRejectedBeforeFetch(
+      {
+        query: "Exa",
+        outputSchema: { type: "object", properties: rootProperties },
+      },
+      /outputSchema.*10.*properties/i,
+    );
+  });
+
+  it("rejects cyclic and non-JSON output schema values", async () => {
+    const cyclic: Record<string, unknown> = { type: "object" };
+    cyclic.properties = { self: cyclic };
+
+    const invalidSchemas: Record<string, unknown>[] = [
+      cyclic,
+      { type: "text", example: undefined },
+      { type: "text", example: () => "not JSON" },
+      { type: "text", example: 1n },
+      { type: "text", example: Number.NaN },
+      { type: "text", example: new Date("2025-01-01T00:00:00Z") },
+    ];
+
+    for (const outputSchema of invalidSchemas) {
+      await expectRejectedBeforeFetch(
+        { query: "Exa", outputSchema },
+        /outputSchema.*JSON/i,
+      );
+    }
+  });
+
+  it.each([
+    { type: "text" },
+    {
+      type: "object",
+      properties: {
+        entries: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: { label: { type: "string" } },
+          },
+        },
+      },
+    },
+  ])("accepts supported output schema %#", async (outputSchema) => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(jsonResponse({ results: [] }));
+
+    await searchExa({ query: "Exa", outputSchema }, { fetch: fetchMock });
+
+    expect(requestBody(fetchMock).outputSchema).toEqual(outputSchema);
+  });
 
   it.each([
     ["company", { excludeDomains: ["example.com"] }, "excludeDomains"],

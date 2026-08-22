@@ -1,6 +1,9 @@
 const EXA_SEARCH_URL = "https://api.exa.ai/search";
 const MAX_ERROR_EXCERPT_LENGTH = 1_000;
 const MAX_DOMAIN_FILTER_ENTRIES = 1_200;
+const MAX_ADDITIONAL_QUERIES = 10;
+const MAX_OUTPUT_SCHEMA_OBJECT_DEPTH = 2;
+const MAX_OUTPUT_SCHEMA_PROPERTIES = 10;
 
 const SEARCH_TYPES = [
   "auto",
@@ -265,10 +268,13 @@ function validateStringArray(
   if (!Array.isArray(value)) {
     throw new Error(`${field} must be an array of non-blank strings.`);
   }
-  if (
-    field !== "additionalQueries" &&
-    value.length > MAX_DOMAIN_FILTER_ENTRIES
-  ) {
+  if (field === "additionalQueries") {
+    if (value.length < 1 || value.length > MAX_ADDITIONAL_QUERIES) {
+      throw new Error(
+        `additionalQueries must contain 1 through ${MAX_ADDITIONAL_QUERIES} entries.`,
+      );
+    }
+  } else if (value.length > MAX_DOMAIN_FILTER_ENTRIES) {
     throw new Error(
       `${field} must contain no more than ${MAX_DOMAIN_FILTER_ENTRIES} entries.`,
     );
@@ -331,14 +337,67 @@ function validateIsoDate(
   field: "startPublishedDate" | "endPublishedDate",
 ): void {
   if (value === undefined) return;
-  if (
-    typeof value !== "string" ||
-    value.trim() === "" ||
-    !/^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(value) ||
-    Number.isNaN(Date.parse(value))
-  ) {
-    throw new Error(`${field} must be a valid ISO 8601 date string.`);
+  if (typeof value !== "string" || !isValidPublicationDate(value)) {
+    throw new Error(
+      `${field} must be a real YYYY-MM-DD date or timezone-qualified RFC 3339 timestamp.`,
+    );
   }
+}
+
+function isValidPublicationDate(value: string): boolean {
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (dateOnly) {
+    return isValidCalendarDate(
+      Number(dateOnly[1]),
+      Number(dateOnly[2]),
+      Number(dateOnly[3]),
+    );
+  }
+
+  const timestamp =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))$/i.exec(
+      value,
+    );
+  if (!timestamp) return false;
+
+  const [, year, month, day, hour, minute, second, offsetHour, offsetMinute] =
+    timestamp;
+  return (
+    isValidCalendarDate(Number(year), Number(month), Number(day)) &&
+    Number(hour) <= 23 &&
+    Number(minute) <= 59 &&
+    Number(second) <= 59 &&
+    (offsetHour === undefined || Number(offsetHour) <= 23) &&
+    (offsetMinute === undefined || Number(offsetMinute) <= 59)
+  );
+}
+
+function isValidCalendarDate(
+  year: number,
+  month: number,
+  day: number,
+): boolean {
+  if (month < 1 || month > 12 || day < 1) return false;
+
+  const daysInMonth = [
+    31,
+    isLeapYear(year) ? 29 : 28,
+    31,
+    30,
+    31,
+    30,
+    31,
+    31,
+    30,
+    31,
+    30,
+    31,
+  ];
+  return day <= (daysInMonth[month - 1] ?? 0);
+}
+
+function isLeapYear(year: number): boolean {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
 }
 
 function validateBoolean(value: unknown, field: "moderation"): void {
@@ -354,15 +413,96 @@ function validateOptionalString(value: unknown, field: "systemPrompt"): void {
 function validateMaxAgeHours(value: unknown): void {
   if (
     value !== undefined &&
-    (typeof value !== "number" || !Number.isInteger(value) || value < -1)
+    (typeof value !== "number" ||
+      !Number.isInteger(value) ||
+      value < -1 ||
+      value > 720)
   ) {
-    throw new Error("maxAgeHours must be -1, 0, or a positive integer.");
+    throw new Error("maxAgeHours must be an integer from -1 through 720.");
   }
 }
 
 function validateOutputSchema(value: unknown): void {
-  if (value !== undefined && (!isRecord(value) || Array.isArray(value))) {
+  if (value === undefined) return;
+  if (!isPlainObject(value)) {
     throw new Error("outputSchema must be a JSON schema object.");
+  }
+  if (value.type !== "text" && value.type !== "object") {
+    throw new Error('outputSchema type must be "text" or "object".');
+  }
+
+  const activePath = new Set<object>();
+  const stack: Array<
+    | { value: unknown; objectDepth: number; exit?: false }
+    | { value: object; objectDepth: number; exit: true }
+  > = [{ value, objectDepth: 0 }];
+  let propertyCount = 0;
+
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (!frame) continue;
+
+    if (frame.exit) {
+      activePath.delete(frame.value);
+      continue;
+    }
+
+    const current = frame.value;
+    if (
+      current === null ||
+      typeof current === "string" ||
+      typeof current === "boolean"
+    ) {
+      continue;
+    }
+    if (typeof current === "number") {
+      if (!Number.isFinite(current)) {
+        throw new Error("outputSchema must contain only JSON-safe values.");
+      }
+      continue;
+    }
+    if (typeof current !== "object") {
+      throw new Error("outputSchema must contain only JSON-safe values.");
+    }
+    if (activePath.has(current)) {
+      throw new Error("outputSchema must be acyclic JSON-safe data.");
+    }
+    if (!Array.isArray(current) && !isPlainObject(current)) {
+      throw new Error("outputSchema must contain only JSON-safe values.");
+    }
+    if (
+      !Array.isArray(current) &&
+      Object.getOwnPropertySymbols(current).length > 0
+    ) {
+      throw new Error("outputSchema must contain only JSON-safe values.");
+    }
+
+    activePath.add(current);
+    stack.push({ value: current, objectDepth: frame.objectDepth, exit: true });
+
+    let childObjectDepth = frame.objectDepth;
+    if (!Array.isArray(current) && current.type === "object") {
+      childObjectDepth += 1;
+      if (childObjectDepth > MAX_OUTPUT_SCHEMA_OBJECT_DEPTH) {
+        throw new Error(
+          `outputSchema object depth must not exceed ${MAX_OUTPUT_SCHEMA_OBJECT_DEPTH}.`,
+        );
+      }
+
+      if (isPlainObject(current.properties)) {
+        propertyCount += Object.keys(current.properties).length;
+        if (propertyCount > MAX_OUTPUT_SCHEMA_PROPERTIES) {
+          throw new Error(
+            `outputSchema must declare no more than ${MAX_OUTPUT_SCHEMA_PROPERTIES} properties.`,
+          );
+        }
+      }
+    }
+
+    const children = Array.isArray(current) ? current : Object.values(current);
+    for (let index = children.length - 1; index >= 0; index -= 1) {
+      stack.push({ value: children[index], objectDepth: childObjectDepth });
+    }
   }
 }
 
@@ -514,6 +654,12 @@ function redactText(value: string, secrets: string[]): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value) || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
 }
 
 function isResponse(value: unknown): value is Response {
