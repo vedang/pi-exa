@@ -30,13 +30,13 @@ Install directly from [GitHub repository](https://github.com/vedang/pi-exa):
 
 ```bash
 # Install for current Pi user.
-pi install https://github.com/vedang/pi-exa
+pi install git:github.com/vedang/pi-exa
 
 # Install only for current project. Pi writes .pi/settings.json.
-pi install -l https://github.com/vedang/pi-exa
+pi install -l git:github.com/vedang/pi-exa
 
 # Load for one Pi run without persisting installation.
-pi -e https://github.com/vedang/pi-exa
+pi -e git:github.com/vedang/pi-exa
 ```
 
 Project-local packages load after project trust is granted. Pi clones Git packages and installs runtime dependencies automatically.
