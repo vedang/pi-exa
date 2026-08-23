@@ -6,7 +6,10 @@ const MIN_URLS = 1;
 const MAX_URLS = 10;
 const MAX_URL_LENGTH = 2_048;
 
-/** Supported inputs for Exa's non-streaming `/contents` endpoint. */
+/**
+ * [ref:exa_contents_scope] Supported bounded inputs for Exa's non-streaming
+ * `/contents` endpoint; README documents deferred options.
+ */
 export interface ExaContentsParams {
   urls: readonly string[];
   maxCharacters?: number;

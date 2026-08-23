@@ -3,6 +3,9 @@ import { describe, expect, it } from "vitest";
 
 interface PackageManifest {
   name: string;
+  version: string;
+  description: string;
+  keywords: string[];
   type: string;
   main: string;
   packageManager: string;
@@ -24,8 +27,17 @@ const manifest = JSON.parse(
 const piPackages = ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent"];
 
 describe("package metadata", () => {
-  it("registers the pi-exa TypeScript extension entry", () => {
+  it("publishes v0.2 search and contents metadata", () => {
     expect(manifest.name).toBe("pi-exa");
+    expect(manifest.version).toBe("0.2.0");
+    expect(manifest.description).toMatch(/search/i);
+    expect(manifest.description).toMatch(/content/i);
+    expect(manifest.keywords).toEqual(
+      expect.arrayContaining(["exa", "search", "contents"]),
+    );
+  });
+
+  it("registers the pi-exa TypeScript extension entry", () => {
     expect(manifest.type).toBe("module");
     expect(manifest.main).toBe("./src/index.ts");
     expect(manifest.pi.extensions).toEqual(["./src/index.ts"]);
@@ -34,7 +46,7 @@ describe("package metadata", () => {
   it("publishes only the complete runtime source tree", () => {
     expect(manifest.files).toEqual(["src"]);
 
-    for (const moduleName of ["index", "client"]) {
+    for (const moduleName of ["index", "client", "contents", "http"]) {
       expect(existsSync(new URL(`src/${moduleName}.ts`, packageRoot))).toBe(
         true,
       );

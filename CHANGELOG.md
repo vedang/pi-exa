@@ -2,24 +2,29 @@
 
 All notable changes to `pi-exa` are documented here.
 
-## Unreleased
+## [0.2.0] — Unreleased
 
 ### Added
 
-- Deterministic isolated-Pi smoke coverage proving the package registers exactly one package-owned `exa_search` tool without credentials or network access.
-- Explicitly opt-in `make test-live` acceptance harness, guarded by `PI_EXA_LIVE=1` and an inherited nonblank `EXA_API_KEY`, while default tests remain offline.
+- Added separate highlights-first `exa_contents` tool for bounded retrieval from 1–10 already-known URLs, with optional bounded text, freshness, and live-crawl timeout controls.
+- Added deterministic isolated-Pi smoke coverage proving package registers exactly one package-owned `exa_search` and one `exa_contents` tool without credentials or network access.
+- Added separately guarded `make test-live` and `make test-live-contents` acceptance harnesses; each can perform one explicitly authorized, potentially billable request while default tests remain offline.
 
 ### Changed
 
 - Aligned development compatibility with Pi SDK `0.84.2` and wildcard Pi host peer dependencies.
-- Enforced current Exa request limits for cache age, additional deep-search queries, publication dates, and structured-output schemas.
-- Added per-search-type end-to-end deadlines, caller cancellation, one-attempt/no-retry behavior, and bounded success and error response reads.
-- Preserved current and deprecated search-type aliases plus bounded nested cost metadata while defensively formatting malformed results.
-- Made truncated full-output files session-scoped, private, cleaned on shutdown, and safely degradable through `fullOutputUnavailable` when filesystem operations fail.
+- Shared one native-fetch transport across search and contents while preserving existing `exa_search` request and error behavior.
+- Added per-search-type end-to-end deadlines plus a 120-second contents deadline, all covering fetch and complete body consumption.
+- Added strict contents request validation, HTTP 200 mixed/all-error status formatting, and bounded safe result/status/cost details.
+- Enforced current Exa request limits for search cache age, additional deep-search queries, publication dates, structured-output schemas, and contents retrieval controls.
+- Preserved current and deprecated search-type aliases while defensively formatting malformed search and contents entries.
+- Gave truncated contents output its own private `exa-contents-output.txt` file; search continues using `exa-search-output.txt`. Both use fresh session-scoped directories, `0600` files, best-effort shutdown cleanup, and safe `fullOutputUnavailable` degradation.
 
 ### Security
 
-- Added bounded iterative response inspection and API-key redaction, structured-output traversal budgets, sanitized error excerpts, and explicit treatment of retrieved content as untrusted evidence.
+- Added shared 5 MiB success-body and 64 KiB error-body limits, 1,000-character sanitized error excerpts, bounded iterative response inspection, and API-key redaction.
+- Added exactly-one-attempt, redirect-rejecting, cancellation-aware transport with no automatic retry for ambiguous potentially billable failures.
+- Added explicit prompt and documentation rules treating all retrieved search and contents material as untrusted evidence.
 
 ## [0.1.0] — Initial release
 
