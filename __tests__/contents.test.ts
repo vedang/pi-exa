@@ -535,6 +535,46 @@ describe("getExaContents", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  it("does not reproduce a marker-shaped API key in a success response", async () => {
+    const markerShapedKey = "[REDACTED]";
+    vi.stubEnv("EXA_API_KEY", markerShapedKey);
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      jsonResponse({
+        requestId: `request-${markerShapedKey}`,
+        results: [{ title: `Title ${markerShapedKey}` }],
+        statuses: [],
+      }),
+    );
+
+    const result = await getExaContents(
+      { urls: [SOURCE_URL] },
+      { fetch: fetchMock },
+    );
+
+    expect(JSON.stringify(result)).not.toContain(markerShapedKey);
+  });
+
+  it("does not reproduce a short API key in a request-level error", async () => {
+    const shortKey = "RED";
+    vi.stubEnv("EXA_API_KEY", shortKey);
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        jsonResponse(
+          { error: `request rejected for ${shortKey}` },
+          { status: 400 },
+        ),
+      );
+
+    const error = await getExaContents(
+      { urls: [SOURCE_URL] },
+      { fetch: fetchMock },
+    ).catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).not.toContain(shortKey);
+  });
+
   it.each([
     ["null", null],
     ["array", []],
@@ -678,6 +718,37 @@ describe("getExaContents", () => {
       getExaContents({ urls: [SOURCE_URL] }, { fetch: fetchMock }),
     ).rejects.toThrow("Exa returned an invalid or malformed JSON response.");
     expect(indexedReads).toBeLessThanOrEqual(100_000);
+  });
+
+  it("stops reading wide object values at the node budget", async () => {
+    let propertyReads = 0;
+    const keys = Array.from({ length: 200_000 }, (_, index) => String(index));
+    const wideObject = new Proxy<Record<string, unknown>>(
+      {},
+      {
+        ownKeys: () => keys,
+        getOwnPropertyDescriptor: () => ({
+          configurable: true,
+          enumerable: true,
+        }),
+        get: () => {
+          propertyReads += 1;
+          return null;
+        },
+      },
+    );
+    const response = new Response("{}", { status: 200 });
+    vi.spyOn(JSON, "parse").mockReturnValue({
+      results: [],
+      statuses: [],
+      extra: wideObject,
+    });
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response);
+
+    await expect(
+      getExaContents({ urls: [SOURCE_URL] }, { fetch: fetchMock }),
+    ).rejects.toThrow("Exa returned an invalid or malformed JSON response.");
+    expect(propertyReads).toBeLessThanOrEqual(100_000);
   });
 
   it("redacts key variants through results, statuses, cost, and unknown fields", async () => {

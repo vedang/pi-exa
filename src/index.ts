@@ -21,6 +21,7 @@ import {
   type ExaContentsResponse,
   getExaContents,
 } from "./contents.js";
+import { containsSecretText, redactSecretText } from "./http.js";
 
 // [tag:exa_non_goals] Keep public surface limited to exa_search and
 // exa_contents; defer other Exa endpoints and contents options.
@@ -646,10 +647,16 @@ async function savePrivateOutput(
   try {
     throwIfCancelled(signal, operation);
     directory = await operations.mkdtemp(join(tmpdir(), "pi-exa-"));
+    if (containsConfiguredApiKey(directory)) {
+      throw new Error("Private output path contains configured secret.");
+    }
     sessionOutputDirectories.add(directory);
     throwIfCancelled(signal, operation);
 
     const path = join(directory, `exa-${operation}-output.txt`);
+    if (containsConfiguredApiKey(path)) {
+      throw new Error("Private output path contains configured secret.");
+    }
     throwIfCancelled(signal, operation);
     await operations.writeFile(path, output, {
       encoding: "utf8",
@@ -709,14 +716,16 @@ function formatTruncationNotice(
 // [tag:exa_secret_redaction] Keep a final model-visible scrub as defense in
 // depth even though the client already redacts every response key and string.
 function redactConfiguredApiKey(value: string): string {
-  const configured = process.env.EXA_API_KEY ?? "";
-  const secrets = new Set([configured, configured.trim()]);
-  let redacted = value;
+  return redactSecretText(value, configuredApiKeySecrets());
+}
 
-  for (const secret of secrets) {
-    if (secret) redacted = redacted.replaceAll(secret, "[REDACTED]");
-  }
-  return redacted;
+function containsConfiguredApiKey(value: string): boolean {
+  return containsSecretText(value, configuredApiKeySecrets());
+}
+
+function configuredApiKeySecrets(): string[] {
+  const configured = process.env.EXA_API_KEY ?? "";
+  return [configured, configured.trim()];
 }
 
 function nonBlankString(value: unknown): string | undefined {

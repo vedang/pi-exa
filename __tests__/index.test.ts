@@ -146,7 +146,10 @@ function oversizedResponse(requestId = "req-large"): unknown {
   };
 }
 
-function oversizedContentsResponse(requestId = "req-large-contents"): unknown {
+function oversizedContentsResponse(
+  requestId = "req-large-contents",
+  secret = FAKE_API_KEY,
+): unknown {
   const oversizedText = Array.from(
     { length: DEFAULT_MAX_LINES + 100 },
     (_, index) => `${index}: ${"content".repeat(16)}`,
@@ -156,9 +159,9 @@ function oversizedContentsResponse(requestId = "req-large-contents"): unknown {
     requestId,
     results: [
       {
-        title: `Large contents ${FAKE_API_KEY}`,
+        title: `Large contents ${secret}`,
         url: "https://example.com/large-contents",
-        highlights: [`Secret highlight ${FAKE_API_KEY}`, oversizedText],
+        highlights: [`Secret highlight ${secret}`, oversizedText],
         text: oversizedText,
       },
     ],
@@ -831,6 +834,91 @@ describe("pi-exa extension", () => {
     await shutdown(extension);
     await expect(readFile(fullOutputPath, "utf8")).rejects.toMatchObject({
       code: "ENOENT",
+    });
+  });
+
+  it("does not reproduce a marker-shaped key in truncated model or file output", async () => {
+    const markerShapedKey = "[REDACTED]";
+    vi.stubEnv("EXA_API_KEY", markerShapedKey);
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(
+          jsonResponse(
+            oversizedContentsResponse("req-marker-shaped", markerShapedKey),
+          ),
+        ),
+    );
+    const extension = captureExtension();
+    const tool = findTool(extension.tools, "exa_contents");
+
+    const result = await execute(tool, {
+      urls: ["https://example.com/large-contents"],
+      maxCharacters: 10_000,
+    });
+
+    try {
+      const serialized = JSON.stringify(result);
+      const fullOutputPath = (
+        result.details as { fullOutputPath?: string } | undefined
+      )?.fullOutputPath;
+      expect(serialized).not.toContain(markerShapedKey);
+      expect(fullOutputPath).toBeTruthy();
+      expect(await readFile(fullOutputPath as string, "utf8")).not.toContain(
+        markerShapedKey,
+      );
+    } finally {
+      await shutdown(extension);
+    }
+  });
+
+  it("cleans and hides a generated private path containing the configured key", async () => {
+    const pathKey = "configured-key-in-path";
+    const outputDirectory = `/test/${pathKey}/pi-exa-output`;
+    vi.stubEnv("EXA_API_KEY", pathKey);
+    const writeOutput = vi
+      .fn<OutputFileOperations["writeFile"]>()
+      .mockResolvedValue(undefined);
+    const chmodOutput = vi
+      .fn<OutputFileOperations["chmod"]>()
+      .mockResolvedValue(undefined);
+    const rmOutputDirectory = vi
+      .fn<OutputFileOperations["rm"]>()
+      .mockResolvedValue(undefined);
+    const extension = captureExtension(
+      createPiExaExtension({
+        mkdtemp: vi.fn().mockResolvedValue(outputDirectory),
+        writeFile: writeOutput,
+        chmod: chmodOutput,
+        rm: rmOutputDirectory,
+      }),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(jsonResponse(oversizedContentsResponse())),
+    );
+    const tool = findTool(extension.tools, "exa_contents");
+
+    const result = await execute(tool, {
+      urls: ["https://example.com/large-contents"],
+      maxCharacters: 10_000,
+    });
+    const serialized = JSON.stringify(result);
+
+    expect(serialized).not.toContain(pathKey);
+    expect(result.details).toMatchObject({
+      truncation: { truncated: true },
+      fullOutputUnavailable: true,
+    });
+    expect(result.details).not.toHaveProperty("fullOutputPath");
+    expect(writeOutput).not.toHaveBeenCalled();
+    expect(chmodOutput).not.toHaveBeenCalled();
+    expect(rmOutputDirectory).toHaveBeenCalledWith(outputDirectory, {
+      recursive: true,
+      force: true,
     });
   });
 

@@ -3,6 +3,7 @@ const MAX_SUCCESS_BODY_BYTES = 5 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES = 64 * 1024;
 const MAX_RESPONSE_TREE_DEPTH = 64;
 const MAX_RESPONSE_TREE_NODES = 100_000;
+const REDACTION_MARKER = "[REDACTED]";
 
 type AbortKind = "caller" | "timeout";
 
@@ -418,13 +419,28 @@ function assertResponseTreeWithinBudget(value: unknown): void {
     activePath.add(current);
     stack.push({ value: current, depth: frame.depth, exit: true });
 
-    const children = Array.isArray(current) ? current : Object.values(current);
-    for (let index = children.length - 1; index >= 0; index -= 1) {
-      const child = children[index];
+    if (Array.isArray(current)) {
+      for (let index = current.length - 1; index >= 0; index -= 1) {
+        scheduledNodes += 1;
+        if (scheduledNodes > MAX_RESPONSE_TREE_NODES) {
+          throw new Error("Response tree node budget exceeded.");
+        }
+        const child = current[index];
+        stack.push({
+          value: child,
+          depth: isRecord(child) ? frame.depth + 1 : frame.depth,
+        });
+      }
+      continue;
+    }
+
+    for (const key in current) {
+      if (!Object.hasOwn(current, key)) continue;
       scheduledNodes += 1;
       if (scheduledNodes > MAX_RESPONSE_TREE_NODES) {
         throw new Error("Response tree node budget exceeded.");
       }
+      const child = current[key];
       stack.push({
         value: child,
         depth: isRecord(child) ? frame.depth + 1 : frame.depth,
@@ -466,7 +482,7 @@ function redactResponse(value: unknown, secrets: string[]): unknown {
       assignCloneValue(
         frame.parent,
         frame.key,
-        redactText(frame.value, secrets),
+        redactSecretText(frame.value, secrets),
       );
       continue;
     }
@@ -504,7 +520,7 @@ function redactResponse(value: unknown, secrets: string[]): unknown {
       stack.push({
         value: child,
         parent: clone,
-        key: redactText(key, secrets),
+        key: redactSecretText(key, secrets),
         depth: isRecord(child) ? frame.depth + 1 : frame.depth,
       });
     }
@@ -532,17 +548,51 @@ function assignCloneValue(
 }
 
 function sanitizeErrorText(value: string, secrets: string[]): string {
-  return redactText(value, secrets)
+  return redactSecretText(value, secrets)
     .replaceAll("\r", " ")
     .replaceAll("\n", " ")
     .replaceAll("\t", " ")
     .trim();
 }
 
-function redactText(value: string, secrets: string[]): string {
-  return secrets.reduce(
-    (text, secret) => (secret ? text.replaceAll(secret, "[REDACTED]") : text),
-    value,
+export function containsSecretText(
+  value: string,
+  secrets: readonly string[],
+): boolean {
+  return normalizedSecrets(secrets).some((secret) => value.includes(secret));
+}
+
+export function redactSecretText(
+  value: string,
+  secrets: readonly string[],
+): string {
+  const normalized = normalizedSecrets(secrets);
+  if (normalized.length === 0) return value;
+
+  const replacement = normalized.some((secret) =>
+    REDACTION_MARKER.includes(secret),
+  )
+    ? ""
+    : REDACTION_MARKER;
+  let redacted = value;
+  for (const secret of normalized) {
+    redacted = redacted.replaceAll(secret, replacement);
+  }
+
+  // Replacement boundaries can form another configured secret. Removing any
+  // survivor strictly shortens the string and guarantees the redaction
+  // postcondition without trusting a fixed marker.
+  while (normalized.some((secret) => redacted.includes(secret))) {
+    for (const secret of normalized) {
+      redacted = redacted.replaceAll(secret, "");
+    }
+  }
+  return redacted;
+}
+
+function normalizedSecrets(secrets: readonly string[]): string[] {
+  return [...new Set(secrets.filter((secret) => secret.length > 0))].sort(
+    (left, right) => right.length - left.length,
   );
 }
 
