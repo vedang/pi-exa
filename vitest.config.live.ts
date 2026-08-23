@@ -9,6 +9,7 @@ export default defineConfig({
     exclude: [
       "__tests__/client.test.ts",
       "__tests__/index.test.ts",
+      "__tests__/live-contents.test.ts",
       "__tests__/package.test.ts",
       "__tests__/pi-load.test.ts",
     ],

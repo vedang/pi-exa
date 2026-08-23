@@ -9,6 +9,7 @@ export default defineConfig({
       "__tests__/client.test.ts",
       "__tests__/package.test.ts",
       "__tests__/live.test.ts",
+      "__tests__/live-contents.test.ts",
     ],
     passWithNoTests: true,
   },

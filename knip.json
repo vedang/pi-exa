@@ -4,6 +4,7 @@
     "vitest.config.unit.ts",
     "vitest.config.integration.ts",
     "vitest.config.live.ts",
+    "vitest.config.live-contents.ts",
     "__tests__/fixtures/pi-registration-probe.ts"
   ],
   "project": ["src/**/*.ts", "__tests__/**/*.ts", "vitest.config.*.ts"],

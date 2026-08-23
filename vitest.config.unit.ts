@@ -13,6 +13,7 @@ export default defineConfig({
       "__tests__/index.test.ts",
       "__tests__/pi-load.test.ts",
       "__tests__/live.test.ts",
+      "__tests__/live-contents.test.ts",
     ],
     passWithNoTests: true,
   },

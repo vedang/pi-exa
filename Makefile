@@ -51,3 +51,11 @@ test-live: ## Run one opt-in live Exa acceptance request
 	@if [[ "$${PI_EXA_LIVE:-}" != "1" ]]; then printf '%s\n' "Set PI_EXA_LIVE=1 to run live Exa acceptance." >&2; exit 1; fi
 	@key="$${EXA_API_KEY:-}"; if [[ -z "$${key//[[:space:]]/}" ]]; then printf '%s\n' "Set a nonblank EXA_API_KEY to run live Exa acceptance." >&2; exit 1; fi
 	./node_modules/.bin/vitest run --config vitest.config.live.ts
+
+# [tag:exa_live_opt_in] Contents acceptance has its own dual-guarded target so
+# it cannot run with deterministic or search-live suites.
+.PHONY: test-live-contents
+test-live-contents: ## Run one opt-in live Exa contents acceptance request
+	@if [[ "$${PI_EXA_LIVE:-}" != "1" ]]; then printf '%s\n' "Set PI_EXA_LIVE=1 to run live Exa contents acceptance." >&2; exit 1; fi
+	@key="$${EXA_API_KEY:-}"; if [[ -z "$${key//[[:space:]]/}" ]]; then printf '%s\n' "Set a nonblank EXA_API_KEY to run live Exa contents acceptance." >&2; exit 1; fi
+	./node_modules/.bin/vitest run --config vitest.config.live-contents.ts

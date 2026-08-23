@@ -41,8 +41,9 @@ function captureExaSearchTool(): CapturedLiveExtension {
   };
   piExaExtension(api as ExtensionAPI);
 
-  const tool = tools[0];
-  if (tools.length !== 1 || !tool || tool.name !== "exa_search") {
+  const matches = tools.filter((tool) => tool.name === "exa_search");
+  const tool = matches[0];
+  if (matches.length !== 1 || !tool) {
     throw new Error(
       "Live Exa smoke did not capture exactly one exa_search tool.",
     );
