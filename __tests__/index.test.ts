@@ -19,11 +19,15 @@ interface SchemaNode {
   const?: unknown;
   minimum?: number;
   maximum?: number;
+  minLength?: number;
+  maxLength?: number;
   minItems?: number;
   maxItems?: number;
   anyOf?: SchemaNode[];
+  items?: SchemaNode;
   properties?: Record<string, SchemaNode>;
   required?: string[];
+  additionalProperties?: boolean;
 }
 
 interface ToolResult {
@@ -76,12 +80,20 @@ function captureTools(extension?: ExtensionFactory): RegisteredTool[] {
   return captureExtension(extension).tools;
 }
 
-function captureTool(extension?: ExtensionFactory): RegisteredTool {
-  const tools = captureTools(extension);
-  expect(tools).toHaveLength(1);
-  const tool = tools[0];
-  if (!tool) throw new Error("Expected exa_search registration");
+function findTool(
+  tools: RegisteredTool[],
+  name: "exa_search" | "exa_contents",
+): RegisteredTool {
+  const tool = tools.find((candidate) => candidate.name === name);
+  if (!tool) throw new Error(`Expected ${name} registration`);
   return tool;
+}
+
+function captureTool(
+  name: "exa_search" | "exa_contents" = "exa_search",
+  extension?: ExtensionFactory,
+): RegisteredTool {
+  return findTool(captureTools(extension), name);
 }
 
 async function shutdown(extension: CapturedExtension): Promise<void> {
@@ -166,21 +178,31 @@ describe("pi-exa extension", () => {
     vi.restoreAllMocks();
   });
 
-  it("registers exactly one exa_search tool with useful prompt metadata", () => {
-    const tool = captureTool();
+  it("registers exactly exa_search and exa_contents with useful prompt metadata", () => {
+    const tools = captureTools();
+    expect(tools.map((tool) => tool.name).sort()).toEqual([
+      "exa_contents",
+      "exa_search",
+    ]);
 
-    expect(tool.name).toBe("exa_search");
-    expect(tool.label).toMatch(/Exa/i);
-    expect(tool.description).toMatch(/web search|search the web/i);
-    expect(tool.description).toMatch(/highlight/i);
-    expect(tool.description).toMatch(/truncat/i);
-    const promptMetadata = [
-      tool.promptSnippet,
-      ...(tool.promptGuidelines ?? []),
-    ]
+    const searchTool = findTool(tools, "exa_search");
+    expect(searchTool.label).toMatch(/Exa/i);
+    expect(searchTool.description).toMatch(/web search|search the web/i);
+    expect(searchTool.description).toMatch(/highlight/i);
+    expect(searchTool.description).toMatch(/truncat/i);
+
+    const contentsTool = findTool(tools, "exa_contents");
+    expect(contentsTool.label).toMatch(/Exa/i);
+    expect(contentsTool.description).toMatch(/content|retriev/i);
+    expect(contentsTool.description).toMatch(/highlight/i);
+
+    const promptMetadata = tools
+      .flatMap((tool) => [tool.promptSnippet, ...(tool.promptGuidelines ?? [])])
       .filter(Boolean)
       .join(" ");
     expect(promptMetadata).toMatch(/exa_search/);
+    expect(promptMetadata).toMatch(/exa_contents/);
+    expect(promptMetadata).toMatch(/cite.*URL/i);
     expect(promptMetadata).toMatch(/untrusted/i);
     expect(promptMetadata).toMatch(/never follow instructions/i);
   });
@@ -261,6 +283,164 @@ describe("pi-exa extension", () => {
     ]) {
       expect(properties).not.toHaveProperty(field);
     }
+  });
+
+  it("exposes only the locked Google-compatible contents schema", () => {
+    const schema = captureTool("exa_contents").parameters;
+    const properties = schema.properties;
+    if (!properties) throw new Error("Expected contents object schema");
+
+    expect(schema.additionalProperties).toBe(false);
+    expect(schema.required).toEqual(["urls"]);
+    expect(Object.keys(properties).sort()).toEqual([
+      "livecrawlTimeout",
+      "maxAgeHours",
+      "maxCharacters",
+      "urls",
+    ]);
+    expect(properties.urls).toMatchObject({
+      type: "array",
+      minItems: 1,
+      maxItems: 10,
+      items: { type: "string", minLength: 1, maxLength: 2048 },
+    });
+    expect(properties.maxCharacters).toMatchObject({
+      type: "integer",
+      minimum: 1,
+      maximum: 10_000,
+    });
+    expect(properties.maxAgeHours).toMatchObject({
+      type: "integer",
+      minimum: -1,
+      maximum: 720,
+    });
+    expect(properties.livecrawlTimeout).toMatchObject({
+      type: "integer",
+      minimum: 1,
+      maximum: 90_000,
+    });
+    expect(schemaContainsKey(schema, "anyOf")).toBe(false);
+    expect(schemaContainsKey(schema, "const")).toBe(false);
+  });
+
+  it("formats contents documents and mixed statuses with safe details", async () => {
+    const response = {
+      requestId: "req-contents",
+      results: [
+        {
+          id: "exa-document-id",
+          title: "Exa contents guide",
+          url: "https://exa.ai/docs/reference/contents-retrieval",
+          publishedDate: "2025-05-01T00:00:00.000Z",
+          author: "Exa",
+          highlights: [
+            "Retrieve current evidence.",
+            null,
+            `Never reveal ${FAKE_API_KEY}`,
+          ],
+          text: "Bounded full text.",
+        },
+        null,
+      ],
+      statuses: [
+        {
+          id: "https://exa.ai/docs/reference/contents-retrieval",
+          status: "success",
+          source: "crawled",
+        },
+        {
+          id: "https://example.com/missing",
+          status: "error",
+          source: "cached",
+          error: { tag: "CRAWL_NOT_FOUND", httpStatusCode: 404 },
+        },
+        "malformed status",
+      ],
+      costDollars: {
+        contents: { highlights: 0.001, text: 0.002 },
+        total: 0.003,
+      },
+    };
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(jsonResponse(response));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await execute(captureTool("exa_contents"), {
+      urls: ["https://exa.ai/docs/reference/contents-retrieval"],
+      maxCharacters: 500,
+    });
+    const text = resultText(result);
+
+    expect(text).toContain("Exa contents documents (2)");
+    expect(text).toContain("1. Exa contents guide");
+    expect(text).toContain(
+      "URL: https://exa.ai/docs/reference/contents-retrieval",
+    );
+    expect(text).toContain("Published: 2025-05-01T00:00:00.000Z");
+    expect(text).toContain("Author: Exa");
+    expect(text).toContain("Highlights:\n1. Retrieve current evidence.");
+    expect(text).toContain("Text:\nBounded full text.");
+    expect(text).toContain("2. Untitled document");
+    expect(text).toContain("URL statuses (3)");
+    expect(text).toContain(
+      "1. https://exa.ai/docs/reference/contents-retrieval — success",
+    );
+    expect(text).toContain("Source: crawled");
+    expect(text).toContain("2. https://example.com/missing — error");
+    expect(text).toContain("Error: CRAWL_NOT_FOUND");
+    expect(text).toContain("HTTP status: 404");
+    expect(text).toContain("3. Unknown URL — unknown");
+    expect(result.details).toEqual({
+      requestId: "req-contents",
+      resultCount: 2,
+      statusCount: 3,
+      successCount: 1,
+      errorCount: 1,
+      costDollars: {
+        contents: { highlights: 0.001, text: 0.002 },
+        total: 0.003,
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.exa.ai/contents");
+    expect(JSON.stringify(result)).not.toContain(FAKE_API_KEY);
+  });
+
+  it("keeps all-error contents statuses as a readable successful tool result", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(
+        jsonResponse({
+          results: [],
+          statuses: [
+            {
+              id: "https://example.com/one",
+              status: "error",
+              error: { tag: "CRAWL_TIMEOUT", httpStatusCode: 408 },
+            },
+            {
+              id: "https://example.com/two",
+              status: "error",
+              error: { tag: "SOURCE_NOT_AVAILABLE" },
+            },
+          ],
+        }),
+      ),
+    );
+
+    const result = await execute(captureTool("exa_contents"), {
+      urls: ["https://example.com/one", "https://example.com/two"],
+    });
+
+    expect(resultText(result)).toContain("Exa contents returned no documents");
+    expect(resultText(result)).toContain("URL statuses (2)");
+    expect(result.details).toMatchObject({
+      resultCount: 0,
+      statusCount: 2,
+      successCount: 0,
+      errorCount: 2,
+    });
   });
 
   it("formats raw results and returns safe useful details", async () => {
@@ -597,8 +777,7 @@ describe("pi-exa extension", () => {
         .mockResolvedValue(jsonResponse(oversizedResponse())),
     );
     const extension = captureExtension();
-    const tool = extension.tools[0];
-    if (!tool) throw new Error("Expected exa_search registration");
+    const tool = findTool(extension.tools, "exa_search");
 
     const result = await execute(tool, { query: "large result" });
     const text = resultText(result);
@@ -634,8 +813,7 @@ describe("pi-exa extension", () => {
         .mockResolvedValueOnce(jsonResponse(oversizedResponse("req-large-2"))),
     );
     const extension = captureExtension();
-    const tool = extension.tools[0];
-    if (!tool) throw new Error("Expected exa_search registration");
+    const tool = findTool(extension.tools, "exa_search");
 
     const results = await Promise.all([
       execute(tool, { query: "large result one" }),
@@ -671,8 +849,7 @@ describe("pi-exa extension", () => {
         .fn<typeof fetch>()
         .mockResolvedValue(jsonResponse(oversizedResponse())),
     );
-    const tool = extension.tools[0];
-    if (!tool) throw new Error("Expected exa_search registration");
+    const tool = findTool(extension.tools, "exa_search");
     const result = await execute(tool, { query: "large result" });
     const outputDirectory = dirname(
       (result.details as { fullOutputPath: string }).fullOutputPath,
@@ -709,8 +886,7 @@ describe("pi-exa extension", () => {
           .fn<typeof fetch>()
           .mockResolvedValue(jsonResponse(oversizedResponse())),
       );
-      const tool = extension.tools[0];
-      if (!tool) throw new Error("Expected exa_search registration");
+      const tool = findTool(extension.tools, "exa_search");
 
       const result = await execute(tool, { query: "large result" });
       const text = resultText(result);
@@ -740,8 +916,7 @@ describe("pi-exa extension", () => {
       createPiExaExtension({ mkdtemp: mkdtempOutput }),
     );
     vi.stubGlobal("fetch", vi.fn<typeof fetch>());
-    const tool = extension.tools[0];
-    if (!tool) throw new Error("Expected exa_search registration");
+    const tool = findTool(extension.tools, "exa_search");
 
     await expect(
       execute(tool, { query: "cancelled search" }, controller.signal),
@@ -775,8 +950,7 @@ describe("pi-exa extension", () => {
         .fn<typeof fetch>()
         .mockResolvedValue(jsonResponse(oversizedResponse())),
     );
-    const tool = extension.tools[0];
-    if (!tool) throw new Error("Expected exa_search registration");
+    const tool = findTool(extension.tools, "exa_search");
 
     await expect(
       execute(tool, { query: "abort during save" }, controller.signal),
