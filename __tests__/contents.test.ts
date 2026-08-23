@@ -657,6 +657,29 @@ describe("getExaContents", () => {
     ).rejects.toThrow("Exa returned an invalid or malformed JSON response.");
   });
 
+  it("stops reading wide response children at the node budget", async () => {
+    let indexedReads = 0;
+    const wideResults = new Proxy(new Array<unknown>(200_000), {
+      get(target, property, receiver) {
+        if (typeof property === "string" && /^\d+$/.test(property)) {
+          indexedReads += 1;
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    const response = new Response("{}", { status: 200 });
+    vi.spyOn(JSON, "parse").mockReturnValue({
+      results: wideResults,
+      statuses: [],
+    });
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response);
+
+    await expect(
+      getExaContents({ urls: [SOURCE_URL] }, { fetch: fetchMock }),
+    ).rejects.toThrow("Exa returned an invalid or malformed JSON response.");
+    expect(indexedReads).toBeLessThanOrEqual(100_000);
+  });
+
   it("redacts key variants through results, statuses, cost, and unknown fields", async () => {
     const configuredKey = `  ${FAKE_API_KEY}\n`;
     vi.stubEnv("EXA_API_KEY", configuredKey);

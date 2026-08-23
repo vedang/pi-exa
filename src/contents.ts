@@ -22,45 +22,17 @@ export interface GetExaContentsOptions {
   timeoutMs?: number;
 }
 
-/** Known document fields. Unknown safe fields remain available to formatters. */
-export interface ExaContentsResult {
-  id?: string;
-  url?: string;
-  title?: string;
-  publishedDate?: string;
-  author?: string;
-  text?: string;
-  highlights?: string[];
-  [field: string]: unknown;
-}
-
-/** Known per-URL error fields. */
-export interface ExaContentsStatusError {
-  tag?: string;
-  httpStatusCode?: number;
-  [field: string]: unknown;
-}
-
-/** Known per-URL retrieval status fields. */
-export interface ExaContentsStatus {
-  id?: string;
-  status?: string;
-  source?: string;
-  error?: ExaContentsStatusError;
-  [field: string]: unknown;
-}
-
-/** Finite cost leaves grouped by Exa operation. */
-export interface ExaContentsCostDollars {
-  [field: string]: number | ExaContentsCostDollars;
-}
-
-/** Exa response fields, including unmodeled future fields returned by API. */
+/**
+ * Validated Exa contents response envelope.
+ *
+ * Individual entries and optional metadata stay unknown because malformed
+ * entries are retained for defensive endpoint-specific formatting.
+ */
 export interface ExaContentsResponse {
-  requestId?: string;
-  results: ExaContentsResult[];
-  statuses: ExaContentsStatus[];
-  costDollars?: ExaContentsCostDollars;
+  requestId?: unknown;
+  results: unknown[];
+  statuses: unknown[];
+  costDollars?: unknown;
   [field: string]: unknown;
 }
 

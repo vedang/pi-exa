@@ -390,6 +390,7 @@ function assertResponseTreeWithinBudget(value: unknown): void {
     | { value: object; depth: number; exit: true }
   > = [{ value, depth: isRecord(value) ? 1 : 0 }];
   let visitedNodes = 0;
+  let scheduledNodes = stack.length;
 
   while (stack.length > 0) {
     const frame = stack.pop();
@@ -420,6 +421,10 @@ function assertResponseTreeWithinBudget(value: unknown): void {
     const children = Array.isArray(current) ? current : Object.values(current);
     for (let index = children.length - 1; index >= 0; index -= 1) {
       const child = children[index];
+      scheduledNodes += 1;
+      if (scheduledNodes > MAX_RESPONSE_TREE_NODES) {
+        throw new Error("Response tree node budget exceeded.");
+      }
       stack.push({
         value: child,
         depth: isRecord(child) ? frame.depth + 1 : frame.depth,
