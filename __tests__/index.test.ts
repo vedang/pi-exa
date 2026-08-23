@@ -146,6 +146,32 @@ function oversizedResponse(requestId = "req-large"): unknown {
   };
 }
 
+function oversizedContentsResponse(requestId = "req-large-contents"): unknown {
+  const oversizedText = Array.from(
+    { length: DEFAULT_MAX_LINES + 100 },
+    (_, index) => `${index}: ${"content".repeat(16)}`,
+  ).join("\n");
+  expect(Buffer.byteLength(oversizedText)).toBeGreaterThan(DEFAULT_MAX_BYTES);
+  return {
+    requestId,
+    results: [
+      {
+        title: `Large contents ${FAKE_API_KEY}`,
+        url: "https://example.com/large-contents",
+        highlights: [`Secret highlight ${FAKE_API_KEY}`, oversizedText],
+        text: oversizedText,
+      },
+    ],
+    statuses: [
+      {
+        id: "https://example.com/large-contents",
+        status: "success",
+        source: "crawled",
+      },
+    ],
+  };
+}
+
 async function removeSavedOutput(result: ToolResult): Promise<void> {
   const path = (result.details as { fullOutputPath?: string } | undefined)
     ?.fullOutputPath;
@@ -769,6 +795,100 @@ describe("pi-exa extension", () => {
     });
   });
 
+  it("truncates contents into a private redacted 0600 contents file", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(jsonResponse(oversizedContentsResponse())),
+    );
+    const extension = captureExtension();
+    const tool = findTool(extension.tools, "exa_contents");
+
+    const result = await execute(tool, {
+      urls: ["https://example.com/large-contents"],
+      maxCharacters: 10_000,
+    });
+    const text = resultText(result);
+    const details = result.details as {
+      truncation?: { truncated?: boolean };
+      fullOutputPath?: string;
+      fullOutputUnavailable?: boolean;
+    };
+
+    expect(text).toMatch(/truncated/i);
+    expect(text).not.toContain(FAKE_API_KEY);
+    expect(details.truncation?.truncated).toBe(true);
+    expect(details.fullOutputUnavailable).toBeUndefined();
+    expect(details.fullOutputPath).toMatch(/exa-contents-output\.txt$/);
+    const fullOutputPath = details.fullOutputPath as string;
+    const fullOutput = await readFile(fullOutputPath, "utf8");
+    expect(fullOutput).toContain("Large contents [REDACTED]");
+    expect(fullOutput).toContain(`${DEFAULT_MAX_LINES + 99}:`);
+    expect(fullOutput).not.toContain(FAKE_API_KEY);
+    expect((await stat(fullOutputPath)).mode & 0o777).toBe(0o600);
+
+    await shutdown(extension);
+    await expect(readFile(fullOutputPath, "utf8")).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
+  it("ignores hostile nested contents values and bounds contents cost traversal", async () => {
+    const hostile = nestedObject(20, `hidden ${FAKE_API_KEY}`);
+    const costDollars = Object.fromEntries(
+      Array.from({ length: 130 }, (_, index) => [
+        `cost${String(129 - index).padStart(3, "0")}`,
+        index,
+      ]),
+    );
+    vi.spyOn(JSON, "parse").mockReturnValue({
+      results: [
+        {
+          title: "Safe contents",
+          url: "https://example.com/safe",
+          highlights: ["Visible evidence", hostile, null],
+          text: hostile,
+          unknown: hostile,
+        },
+        hostile,
+        null,
+      ],
+      statuses: [
+        {
+          id: "https://example.com/safe",
+          status: "success",
+          error: { tag: hostile, unknown: hostile },
+          unknown: hostile,
+        },
+        hostile,
+      ],
+      costDollars,
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({})),
+    );
+
+    const result = await execute(captureTool("exa_contents"), {
+      urls: ["https://example.com/safe"],
+    });
+    const text = resultText(result);
+    const details = result.details as {
+      costDollars?: Record<string, number>;
+    };
+    const keys = Object.keys(details.costDollars ?? {});
+
+    expect(text).toContain("Safe contents");
+    expect(text).toContain("Visible evidence");
+    expect(text).toContain("2. Untitled document");
+    expect(text).toContain("3. Untitled document");
+    expect(text).toContain("2. Unknown URL — unknown");
+    expect(text).not.toContain("hidden");
+    expect(keys).toHaveLength(127);
+    expect(keys).toEqual([...keys].sort());
+  });
+
   it("keeps private output usable until session shutdown, then removes it", async () => {
     vi.stubGlobal(
       "fetch",
@@ -792,6 +912,7 @@ describe("pi-exa extension", () => {
     expect(details.fullOutputUnavailable).toBeUndefined();
     expect(details.fullOutputPath).toBeTruthy();
     const fullOutputPath = details.fullOutputPath as string;
+    expect(fullOutputPath).toMatch(/exa-search-output\.txt$/);
     const fullOutput = await readFile(fullOutputPath, "utf8");
     expect(fullOutput).toContain("Large result");
     expect(fullOutput).toContain(`${DEFAULT_MAX_LINES + 99}:`);
@@ -804,27 +925,35 @@ describe("pi-exa extension", () => {
     });
   });
 
-  it("cleans every tracked output directory on session shutdown", async () => {
+  it("cleans every search and contents output directory on session shutdown", async () => {
     vi.stubGlobal(
       "fetch",
       vi
         .fn<typeof fetch>()
         .mockResolvedValueOnce(jsonResponse(oversizedResponse("req-large-1")))
-        .mockResolvedValueOnce(jsonResponse(oversizedResponse("req-large-2"))),
+        .mockResolvedValueOnce(
+          jsonResponse(oversizedContentsResponse("req-large-contents-1")),
+        ),
     );
     const extension = captureExtension();
-    const tool = findTool(extension.tools, "exa_search");
+    const searchTool = findTool(extension.tools, "exa_search");
+    const contentsTool = findTool(extension.tools, "exa_contents");
 
     const results = await Promise.all([
-      execute(tool, { query: "large result one" }),
-      execute(tool, { query: "large result two" }),
+      execute(searchTool, { query: "large result one" }),
+      execute(contentsTool, {
+        urls: ["https://example.com/large-contents"],
+        maxCharacters: 10_000,
+      }),
     ]);
     const paths = results.map(
       (result) =>
         (result.details as { fullOutputPath?: string })
           .fullOutputPath as string,
     );
-    expect(new Set(paths).size).toBe(2);
+    expect(paths[0]).toMatch(/exa-search-output\.txt$/);
+    expect(paths[1]).toMatch(/exa-contents-output\.txt$/);
+    expect(new Set(paths.map((path) => dirname(path))).size).toBe(2);
 
     await shutdown(extension);
     for (const path of paths) {
@@ -866,8 +995,57 @@ describe("pi-exa extension", () => {
     await rm(outputDirectory, { recursive: true, force: true });
   });
 
+  it.each(["mkdtemp", "writeFile", "chmod"] as const)(
+    "degrades contents safely when %s fails and cleans partial output",
+    async (operation) => {
+      const outputDirectory = `/test/pi-exa-contents-${operation}`;
+      const fileSystemError = new Error(`raw ${operation} failure`);
+      const rmOutputDirectory = vi.fn<OutputFileOperations["rm"]>();
+      const operations: Partial<OutputFileOperations> = {
+        mkdtemp: vi.fn().mockResolvedValue(outputDirectory),
+        writeFile: vi.fn().mockResolvedValue(undefined),
+        chmod: vi.fn().mockResolvedValue(undefined),
+        rm: rmOutputDirectory,
+      };
+      operations[operation] = vi.fn().mockRejectedValue(fileSystemError);
+      const extension = captureExtension(createPiExaExtension(operations));
+      vi.stubGlobal(
+        "fetch",
+        vi
+          .fn<typeof fetch>()
+          .mockResolvedValue(jsonResponse(oversizedContentsResponse())),
+      );
+      const tool = findTool(extension.tools, "exa_contents");
+
+      const result = await execute(tool, {
+        urls: ["https://example.com/large-contents"],
+        maxCharacters: 10_000,
+      });
+      const text = resultText(result);
+      const serialized = JSON.stringify(result);
+
+      expect(text).toMatch(/truncated/i);
+      expect(text).toMatch(/complete redacted output unavailable/i);
+      expect(result.details).toMatchObject({
+        truncation: { truncated: true },
+        fullOutputUnavailable: true,
+      });
+      expect(result.details).not.toHaveProperty("fullOutputPath");
+      expect(serialized).not.toContain(fileSystemError.message);
+      expect(serialized).not.toContain(outputDirectory);
+      if (operation === "mkdtemp") {
+        expect(rmOutputDirectory).not.toHaveBeenCalled();
+      } else {
+        expect(rmOutputDirectory).toHaveBeenCalledWith(outputDirectory, {
+          recursive: true,
+          force: true,
+        });
+      }
+    },
+  );
+
   it.each(["writeFile", "chmod"] as const)(
-    "degrades safely when %s fails and cleans partial output",
+    "degrades safely when search %s fails and cleans partial output",
     async (operation) => {
       const outputDirectory = `/test/pi-exa-${operation}`;
       const fileSystemError = new Error(`raw ${operation} failure`);
@@ -923,6 +1101,62 @@ describe("pi-exa extension", () => {
     ).rejects.toThrow("Exa search request was cancelled.");
     expect(mkdtempOutput).not.toHaveBeenCalled();
   });
+
+  it.each(["mkdtemp", "writeFile", "chmod"] as const)(
+    "cleans partial contents output and throws cancellation during %s",
+    async (operation) => {
+      const controller = new AbortController();
+      const outputDirectory = `/test/pi-exa-contents-aborted-${operation}`;
+      const rmOutputDirectory = vi.fn<OutputFileOperations["rm"]>();
+      const operations: Partial<OutputFileOperations> = {
+        mkdtemp: vi.fn().mockResolvedValue(outputDirectory),
+        writeFile: vi.fn().mockResolvedValue(undefined),
+        chmod: vi.fn().mockResolvedValue(undefined),
+        rm: rmOutputDirectory,
+      };
+      if (operation === "mkdtemp") {
+        operations.mkdtemp = vi.fn().mockImplementation(async () => {
+          controller.abort();
+          return outputDirectory;
+        });
+      } else if (operation === "writeFile") {
+        operations.writeFile = vi
+          .fn<OutputFileOperations["writeFile"]>()
+          .mockImplementation(async (_path, _output, options) => {
+            expect(options.signal).toBe(controller.signal);
+            controller.abort();
+            throw new DOMException("write aborted", "AbortError");
+          });
+      } else {
+        operations.chmod = vi.fn().mockImplementation(async () => {
+          controller.abort();
+        });
+      }
+      const extension = captureExtension(createPiExaExtension(operations));
+      vi.stubGlobal(
+        "fetch",
+        vi
+          .fn<typeof fetch>()
+          .mockResolvedValue(jsonResponse(oversizedContentsResponse())),
+      );
+      const tool = findTool(extension.tools, "exa_contents");
+
+      await expect(
+        execute(
+          tool,
+          {
+            urls: ["https://example.com/large-contents"],
+            maxCharacters: 10_000,
+          },
+          controller.signal,
+        ),
+      ).rejects.toThrow("Exa contents request was cancelled.");
+      expect(rmOutputDirectory).toHaveBeenCalledWith(outputDirectory, {
+        recursive: true,
+        force: true,
+      });
+    },
+  );
 
   it("cleans partial output and throws cancellation during filesystem work", async () => {
     const controller = new AbortController();
