@@ -57,7 +57,7 @@ const probe = resolve(
 
 describe("real Pi package registration", () => {
   it(
-    "loads exactly one package-owned exa_search without network access",
+    "loads exactly one package-owned exa_search and exa_contents without network access",
     async () => {
       const agentDir = await mkdtemp(join(tmpdir(), "pi-exa-registration-"));
       await writeFile(join(agentDir, "auth.json"), "{}\n", { mode: 0o600 });
@@ -139,7 +139,7 @@ describe("real Pi package registration", () => {
         const markerCount = stderr.split(PI_REGISTRATION_MARKER).length - 1;
         if (markerCount !== 1) {
           throw new Error(
-            "Local Pi registration smoke did not report exactly one owned tool.",
+            "Local Pi registration smoke did not report exactly two owned tools.",
           );
         }
       } finally {

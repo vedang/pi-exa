@@ -7,6 +7,8 @@ export const PI_REGISTRATION_MARKER = "PI_EXA_REGISTRATION_OK";
 const packageRoot = resolve(fileURLToPath(new URL("../../", import.meta.url)));
 const packageEntry = resolve(packageRoot, "src/index.ts");
 
+const EXPECTED_TOOL_NAMES = ["exa_contents", "exa_search"];
+
 export default function registrationProbe(pi: ExtensionAPI): void {
   let fetchAttempts = 0;
   const originalFetch = globalThis.fetch;
@@ -17,19 +19,22 @@ export default function registrationProbe(pi: ExtensionAPI): void {
   };
 
   pi.on("session_start", () => {
-    const matches = pi
+    const packageTools = pi
       .getAllTools()
-      .filter(
-        (tool) =>
-          tool.name === "exa_search" &&
-          tool.sourceInfo.path === packageEntry &&
-          tool.sourceInfo.source === "cli" &&
-          tool.sourceInfo.scope === "temporary" &&
-          tool.sourceInfo.origin === "top-level" &&
-          tool.sourceInfo.baseDir === undefined,
-      );
+      .filter((tool) => tool.sourceInfo.path === packageEntry);
+    const toolNames = packageTools.map((tool) => tool.name).sort();
+    const hasExactOwnership = packageTools.every(
+      (tool) =>
+        tool.sourceInfo.source === "cli" &&
+        tool.sourceInfo.scope === "temporary" &&
+        tool.sourceInfo.origin === "top-level" &&
+        tool.sourceInfo.baseDir === undefined,
+    );
+    const hasExactTools =
+      toolNames.length === EXPECTED_TOOL_NAMES.length &&
+      toolNames.every((name, index) => name === EXPECTED_TOOL_NAMES[index]);
 
-    if (fetchAttempts !== 0 || matches.length !== 1) {
+    if (fetchAttempts !== 0 || !hasExactOwnership || !hasExactTools) {
       throw new Error("Pi registration probe failed.");
     }
 
