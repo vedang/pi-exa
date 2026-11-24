@@ -19,7 +19,6 @@ Use `exa_search` for current or external information unavailable in your reposit
 
 - Pi compatible with SDK `0.84.2`. Development SDKs pin `0.84.2`; runtime Pi core dependencies use wildcard peer ranges so Pi host supplies matching packages.
 - Node.js `>=22.19.0` for extension runtime
-- Bun `1.3.14` for local development and lockfile management
 - An Exa API key
 
 Pi packages run extension code with host-process access. Review package source before installing it.
@@ -39,7 +38,7 @@ pi install -l git:github.com/vedang/pi-exa
 pi -e git:github.com/vedang/pi-exa
 ```
 
-Project-local packages load after project trust is granted. Pi clones Git packages and installs runtime dependencies automatically.
+Pi loads project-local packages after you grant project trust. Pi clones Git packages and installs runtime dependencies with its configured package manager. You do not need the development tools to use this extension.
 
 ## Configure Exa authentication
 
@@ -323,15 +322,18 @@ Non-2xx Exa errors include status and bounded, sanitized response excerpt. API k
 
 ## Development
 
+Install pnpm `12.16.1`, the version in `package.json`. Then run:
+
 ```bash
-bun install
+make init
 make format
 make check
 make test
-bun pm pack --dry-run
 ```
 
-`bun.lock` is authoritative. Keep Bun-only lockfile workflow: do not create or commit `package-lock.json`.
+`make init` installs the exact dependency versions in `pnpm-lock.yaml`. You can also run the Make targets with `pnpm run init`, `pnpm run format`, `pnpm run check`, and `pnpm run test`.
+
+To create a local package archive without publishing, run `pnpm pack`.
 
 Automated tests mock `fetch` with fake keys and deterministic Exa responses. `make test` runs unit and integration suites only; it excludes both live acceptance files and makes no live, billable Exa calls.
 

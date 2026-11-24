@@ -1,0 +1,7 @@
+# Pi supplies the extension's runtime peers. The SDKs are explicit dev dependencies.
+autoInstallPeers: false
+
+# These hooks are a no-op and a version warning, not native builds.
+allowBuilds:
+  '@google/genai': false
+  protobufjs: false

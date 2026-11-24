@@ -13,6 +13,7 @@ All notable changes to `pi-exa` are documented here.
 
 ### Changed
 
+- Local development uses pnpm for dependency installation and quality checks. The Pi install commands stay the same.
 - Aligned development compatibility with Pi SDK `0.84.2` and wildcard Pi host peer dependencies.
 - Shared one native-fetch transport across search and contents while preserving existing `exa_search` request and error behavior.
 - Added per-search-type end-to-end deadlines plus a 120-second contents deadline, all covering fetch and complete body consumption.

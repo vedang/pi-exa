@@ -1,7 +1,7 @@
 {
   "name": "pi-exa",
   "version": "0.2.0",
-  "packageManager": "bun@1.3.14",
+  "packageManager": "pnpm@12.16.1",
   "description": "Exa web search and contents retrieval tools for Pi.",
   "type": "module",
   "main": "./src/index.ts",
@@ -23,6 +23,7 @@
     "image": "https://raw.githubusercontent.com/vedang/pi-exa/main/images/banner.png"
   },
   "scripts": {
+    "init": "make init",
     "format": "make format",
     "check": "make check",
     "test": "make test"

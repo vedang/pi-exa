@@ -8,7 +8,6 @@ interface PackageManifest {
   keywords: string[];
   type: string;
   main: string;
-  packageManager: string;
   engines: Record<string, string>;
   pi: { extensions: string[] };
   scripts: Record<string, string>;
@@ -53,11 +52,8 @@ describe("package metadata", () => {
     }
   });
 
-  it("pins Bun and the authoritative Node runtime floor", () => {
-    expect(manifest.packageManager).toBe("bun@1.3.14");
+  it("declares the Node runtime floor for package consumers", () => {
     expect(manifest.engines.node).toBe(">=22.19.0");
-    expect(existsSync(new URL("bun.lock", packageRoot))).toBe(true);
-    expect(existsSync(new URL("package-lock.json", packageRoot))).toBe(false);
   });
 
   it("pins development SDKs while using Pi host peer ranges", () => {
