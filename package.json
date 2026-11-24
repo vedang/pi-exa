@@ -1,7 +1,7 @@
 {
   "name": "pi-exa",
   "version": "0.2.0",
-  "packageManager": "pnpm@12.16.1",
+  "packageManager": "pnpm@12.23.0",
   "description": "Exa web search and contents retrieval tools for Pi.",
   "type": "module",
   "main": "./src/index.ts",

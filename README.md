@@ -322,7 +322,7 @@ Non-2xx Exa errors include status and bounded, sanitized response excerpt. API k
 
 ## Development
 
-Install pnpm `12.16.1`, the version in `package.json`. Then run:
+Install the pnpm version pinned in `package.json`. Then run:
 
 ```bash
 make init
