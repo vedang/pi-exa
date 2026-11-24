@@ -552,6 +552,23 @@ function buildContentsDetails(
   return details;
 }
 
+// [tag:exa_cost_line] A missing or unusable total must never read as a zero
+// cost, while a real zero total still reads as $0.
+function formatCostLine(total: number | undefined): string {
+  return total === undefined
+    ? "Exa estimated cost: unavailable"
+    : `Exa estimated cost: $${String(total)}`;
+}
+
+function costTotal(
+  costDollars: ExaCostDollars | undefined,
+): number | undefined {
+  const total = costDollars?.total;
+  return typeof total === "number" && Number.isFinite(total) && total >= 0
+    ? total
+    : undefined;
+}
+
 function safeCostDollars(value: unknown): ExaCostDollars | undefined {
   const budget = { visitedNodes: 0 };
   const copied = copyCostNode(value, 0, budget);
@@ -585,7 +602,11 @@ function copyCostNode(
     : undefined;
 }
 
-async function finalizeToolOutput<Details extends OutputLifecycleDetails>(
+// [tag:exa_cost_line] The estimated-cost line is appended after head truncation
+// so truncating long result text can never drop it.
+async function finalizeToolOutput<
+  Details extends OutputLifecycleDetails & { costDollars?: ExaCostDollars },
+>(
   completeText: string,
   details: Details,
   operation: ExaOperation,
@@ -596,6 +617,8 @@ async function finalizeToolOutput<Details extends OutputLifecycleDetails>(
   content: Array<{ type: "text"; text: string }>;
   details: Details;
 }> {
+  const costLine = formatCostLine(costTotal(details.costDollars));
+  const completeOutput = `${completeText}\n\n${costLine}`;
   const truncation = truncateHead(completeText, {
     maxLines: DEFAULT_MAX_LINES,
     maxBytes: DEFAULT_MAX_BYTES,
@@ -615,7 +638,7 @@ async function finalizeToolOutput<Details extends OutputLifecycleDetails>(
     };
 
     const fullOutputPath = await savePrivateOutput(
-      completeText,
+      completeOutput,
       operation,
       signal,
       operations,
@@ -628,6 +651,8 @@ async function finalizeToolOutput<Details extends OutputLifecycleDetails>(
     }
     text += formatTruncationNotice(details.truncation, fullOutputPath);
   }
+
+  text += `\n\n${costLine}`;
 
   return {
     content: [{ type: "text", text }],

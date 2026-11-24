@@ -73,7 +73,7 @@ Every search sends a non-streaming `POST https://api.exa.ai/search` request with
 }
 ```
 
-`query` is added from tool input. Other fields are added only when supplied. `exa_search` returns readable result summaries and safe metadata such as result count, request ID, search type, and finite bounded cost data when Exa returns it. Deep structured responses retain `output.content` and `output.grounding` in tool text.
+`query` is added from tool input. Other fields are added only when supplied. `exa_search` returns readable result summaries and safe metadata such as result count, request ID, search type, and finite bounded cost data when Exa returns it. Readable output ends with one compact estimated-cost line (see [Estimated call cost](#estimated-call-cost)). Deep structured responses retain `output.content` and `output.grounding` in tool text.
 
 ### Search options and validation
 
@@ -149,11 +149,23 @@ Documents and URL statuses remain in Exa-returned order. When valid, document se
 
 An HTTP 200 response can contain mixed or all-error per-URL statuses. `exa_contents` returns these as readable successful tool output rather than failing whole call or retrying failed URLs. Do not assume one result per requested URL or equal `results`/`urls` lengths. Request-level non-2xx responses still throw sanitized errors. Malformed top-level responses are rejected; malformed individual entries are formatted defensively.
 
-Safe details include result/status/success/error counts, nonblank request ID, bounded finite nested `costDollars`, and truncation/private-output metadata when applicable. `costDollars` is informative provider metadata, not billing ledger, exact invoice, or hard limit.
+Safe details include result/status/success/error counts, nonblank request ID, bounded finite nested `costDollars`, and truncation/private-output metadata when applicable. `costDollars` is informative provider metadata, not billing ledger, exact invoice, or hard limit. Readable output also ends with the [estimated call cost](#estimated-call-cost) line.
 
 ### Contents pricing
 
 Exa currently prices highlights and text as separate content types. At current [Exa pricing](https://exa.ai/docs/reference/pricing), highlights-only retrieval is `$1 / 1,000 pages`; requesting both highlights and text is `$2 / 1,000 pages`, or **2×** highlights-only. Pricing can change—check Exa's current page before cost-sensitive use. Each attempted retrieval may be billable, including ambiguous failures; package never retries automatically.
+
+## Estimated call cost
+
+Every successful search and contents result ends with one compact line built from the finite numeric `costDollars.total` that Exa returns for that request:
+
+```text
+Exa estimated cost: $0.007
+```
+
+The line is an estimate reported by Exa, not an invoice or a billing ledger. It never sums breakdown fields, and `details.costDollars` keeps the same bounded breakdown as before. A real total of `0` prints as `$0`. When the total is absent or unusable, meaning missing, nonnumeric, non-finite, or negative, the line reads `Exa estimated cost: unavailable` instead of printing zero. Only successful responses reach this line. A thrown or ambiguous failure still may have been billed.
+
+Because the line is appended after head truncation, it stays visible even when result text is truncated, and it is also written to the private full-output file.
 
 ## Request lifecycle and safety bounds
 

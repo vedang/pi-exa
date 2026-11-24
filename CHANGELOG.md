@@ -9,6 +9,7 @@ All notable changes to `pi-exa` are documented here.
 - Added separate highlights-first `exa_contents` tool for bounded retrieval from 1–10 already-known URLs, with optional bounded text, freshness, and live-crawl timeout controls.
 - Added deterministic isolated-Pi smoke coverage proving package registers exactly one package-owned `exa_search` and one `exa_contents` tool without credentials or network access.
 - Added separately guarded `make test-live` and `make test-live-contents` acceptance harnesses; each can perform one explicitly authorized, potentially billable request while default tests remain offline.
+- Added a trailing `Exa estimated cost: $0.007` line to successful `exa_search` and `exa_contents` output. The line takes its value from the finite `costDollars.total` already kept in tool details. A real zero total prints as `$0`, and a missing or unusable total prints `unavailable`. The line survives output truncation. Tool details are unchanged.
 
 ### Changed
 

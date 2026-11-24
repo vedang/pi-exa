@@ -503,8 +503,91 @@ describe("pi-exa extension", () => {
       requestId: "req-raw",
       searchType: "auto",
       resultCount: 1,
+      costDollars: { search: 0.005, contents: 0.001, total: 0.006 },
     });
     expect(JSON.stringify(result)).not.toContain(FAKE_API_KEY);
+  });
+
+  const costLineCases: Array<[string, unknown, string]> = [
+    ["a finite total", { total: 0.007 }, "Exa estimated cost: $0.007"],
+    ["a real zero total", { total: 0 }, "Exa estimated cost: $0"],
+    ["an absent total", { search: 0.005 }, "Exa estimated cost: unavailable"],
+    ["no cost metadata", undefined, "Exa estimated cost: unavailable"],
+    ["an unusable total", { total: null }, "Exa estimated cost: unavailable"],
+    ["a negative total", { total: -0.007 }, "Exa estimated cost: unavailable"],
+  ];
+
+  it.each(costLineCases)(
+    "ends exa_search output with the cost line for %s",
+    async (_label, costDollars, expectedLine) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn<typeof fetch>().mockResolvedValue(
+          jsonResponse({
+            requestId: "req-search-cost-line",
+            results: [],
+            costDollars,
+          }),
+        ),
+      );
+
+      const result = await execute(captureTool(), { query: "cost line" });
+      const text = resultText(result);
+
+      expect(text.endsWith(expectedLine)).toBe(true);
+    },
+  );
+
+  it.each(costLineCases)(
+    "ends exa_contents output with the cost line for %s",
+    async (_label, costDollars, expectedLine) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn<typeof fetch>().mockResolvedValue(
+          jsonResponse({
+            requestId: "req-contents-cost-line",
+            results: [],
+            statuses: [],
+            costDollars,
+          }),
+        ),
+      );
+
+      const result = await execute(captureTool("exa_contents"), {
+        urls: ["https://example.com/source"],
+      });
+      const text = resultText(result);
+
+      expect(text.endsWith(expectedLine)).toBe(true);
+    },
+  );
+
+  it("keeps the cost line visible after truncating long search output", async () => {
+    const response = oversizedResponse("req-cost-truncated") as Record<
+      string,
+      unknown
+    >;
+    response.costDollars = { total: 0.007 };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(response)),
+    );
+
+    const result = await execute(captureTool(), { query: "large cost result" });
+    const text = resultText(result);
+    const details = result.details as {
+      truncation?: { truncated?: boolean };
+      fullOutputPath?: string;
+    };
+
+    expect(details.truncation?.truncated).toBe(true);
+    expect(text).toMatch(/\[Output truncated:/);
+    expect(text.endsWith("Exa estimated cost: $0.007")).toBe(true);
+    const fullOutputPath = details.fullOutputPath as string;
+    expect(await readFile(fullOutputPath, "utf8")).toContain(
+      "Exa estimated cost: $0.007",
+    );
+    await removeSavedOutput(result);
   });
 
   it.each([
